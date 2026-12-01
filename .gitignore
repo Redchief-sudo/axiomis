@@ -1,0 +1,48 @@
+# Credentials and local environment files (at every directory depth)
+.env
+.env.*
+!.env.example
+.dnv
+.dnv.*
+*.pem
+*.key
+*.p12
+*.pfx
+
+# Python environments and generated caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+htmlcov/
+*.egg-info/
+build/
+dist/
+
+# Trading databases, sidecars, runtime state, and logs
+*.sqlite
+*.sqlite3
+*.db
+*.sqlite-*
+*.sqlite3-*
+*.db-*
+*.sqlite.lock
+*.sqlite3.lock
+*.db.lock
+*.log
+
+# Local datasets; data/ also contains source code and must remain tracked
+*.csv
+*.parquet
+*.feather
+*.arrow
+
+# OS/editor files
+.DS_Store
+.vscode/
+.idea/

@@ -1,0 +1,216 @@
+"""Rev.5.2.1 read-only, fail-closed broker/journal continuity assessment.
+
+This is NOT an authorization layer. No order may be submitted based on this
+report. Broker order-history retention, lag, and non-atomicity require later
+broker-backed qualification and reconciled risk reservations.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from decimal import Decimal
+from datetime import datetime, timezone, timedelta
+
+from broker.market_data import broker_time
+from broker.port import BrokerError, BrokerPort, Order
+from order_control.journal import IntentIntegrityError, IntentJournal, STATUS_MAP, FINAL_STATES, _validated_observation
+
+
+@dataclass(frozen=True)
+class ContinuityReport:
+    journal_id: str
+    broker_orders_seen: int
+    journal_orders_seen: int
+    unresolved_intents: tuple[str, ...]
+    known_owned_order_ids: tuple[str, ...]
+    dispatch_authorized: bool = False
+    checkpoint: str | None = None
+    status: str = 'ADVANCED'
+
+
+def _index_orders(items: tuple[Order, ...]) -> dict[str, Order]:
+    indexed: dict[str, Order] = {}
+    ids: set[str] = set()
+    for order in items:
+        if not isinstance(order, Order) or not order.client_order_id or not order.order_id:
+            raise IntentIntegrityError('Malformed broker order in continuity scan')
+        if order.order_id in ids or order.client_order_id in indexed:
+            raise IntentIntegrityError('Duplicate broker order identity in continuity scan')
+        ids.add(order.order_id)
+        indexed[order.client_order_id] = order
+    return indexed
+
+
+def _stable_identity(order: Order) -> tuple:
+    return (order.order_id, order.client_order_id, order.symbol, order.side,
+            order.quantity, order.order_type, order.time_in_force)
+
+
+def assess_broker_continuity(journal: IntentJournal, broker: BrokerPort, *,
+                             scan_until: datetime | None = None) -> ContinuityReport:
+    """Conservative scoped discovery and direct verification of observed orders.
+
+    Neither API history nor a successful not-found lookup establishes a
+    historical negative; this report cannot grant dispatch authorization.
+    """
+    if broker.venue != journal.venue:
+        raise IntentIntegrityError('Broker venue mismatch')
+    try:
+        account = broker.get_account()
+        if (account.account_id != journal.account_id or account.status != 'ACTIVE'
+                or account.currency != 'USD' or not account.cash.is_finite()
+                or not account.buying_power.is_finite()):
+            raise IntentIntegrityError('Broker account not qualified for continuity assessment')
+        # Broker time is authoritative for the upper boundary. A host clock
+        # offset beyond policy prevents use of locally initialized creation times.
+        scan_started = datetime.now(timezone.utc)
+        broker_clock = broker.get_clock()
+        broker_now = broker_time(broker_clock.timestamp)
+        if abs((broker_now - scan_started).total_seconds()) > 2:
+            raise IntentIntegrityError('Broker/host clock disagreement; continuity unqualified')
+        created = datetime.fromisoformat(journal.created_at.replace('Z', '+00:00'))
+        previous = (datetime.fromisoformat(journal.scan_checkpoint.replace('Z','+00:00'))
+                    if journal.scan_checkpoint else created - timedelta(minutes=5))
+        # Five-minute overlap and 30-second visibility delay are *policy*;
+        # neither asserts an Alpaca visibility bound or infinite retention.
+        left = previous - timedelta(minutes=5)
+        if scan_until is not None:
+            if (not isinstance(scan_until, datetime) or scan_until.tzinfo is None
+                    or scan_until.utcoffset() is None):
+                raise IntentIntegrityError('Invalid catch-up scan boundary')
+            # Never advance beyond broker-time at assessment start minus the
+            # visibility margin; cannot certify late-arriving orders.
+            right = min(scan_until.astimezone(timezone.utc), broker_now - timedelta(seconds=30))
+            if right <= left + timedelta(seconds=30):
+                raise IntentIntegrityError('Catch-up interval cannot advance safely')
+        else:
+            right = broker_now + timedelta(days=1)
+        format_time = lambda t: t.isoformat(timespec='microseconds').replace('+00:00','Z')
+        first = _index_orders(broker.get_order_history_window(format_time(left), format_time(right)))
+        second = _index_orders(broker.get_order_history_window(format_time(left), format_time(right)))
+    except (BrokerError, ValueError, TypeError, AttributeError) as exc:
+        raise IntentIntegrityError('Scoped broker continuity evidence unavailable') from exc
+    if first.keys() != second.keys():
+        raise IntentIntegrityError('Broker order identity set changed during continuity assessment')
+    local = {intent.client_order_id: intent for intent in journal.list_intents()}
+    prefix = 'ax' + journal.journal_id + '-'
+    for client_id, older in first.items():
+        newer = second[client_id]
+        if _stable_identity(older) != _stable_identity(newer):
+            raise IntentIntegrityError('Immutable broker order terms changed during continuity assessment')
+        if not client_id.startswith(prefix):
+            continue  # account's unrelated orders may fill or change status
+        intent = local.get(client_id)
+        if intent is None:
+            raise IntentIntegrityError('Orphan broker order under this journal identity')
+        if intent.status in ('PREPARED', 'WITHDRAWN'):
+            raise IntentIntegrityError('Broker order contradicts local undispatched intent')
+        if (newer.symbol != intent.symbol or newer.side != intent.side
+                or newer.quantity != intent.quantity
+                or newer.order_type != intent.order_type
+                or newer.time_in_force != intent.time_in_force):
+            raise IntentIntegrityError('Owned broker order differs from local intent terms')
+        if intent.broker_order_id and intent.broker_order_id != newer.order_id:
+            raise IntentIntegrityError('Broker order identity differs from journal observation')
+        if (older.status not in STATUS_MAP or newer.status not in STATUS_MAP
+                or not isinstance(older.filled_quantity, Decimal)
+                or not isinstance(newer.filled_quantity, Decimal)
+                or not older.filled_quantity.is_finite() or not newer.filled_quantity.is_finite()
+                or not Decimal(0) <= older.filled_quantity <= newer.filled_quantity <= intent.quantity):
+            raise IntentIntegrityError('Owned broker order fill/status evidence invalid')
+        # Validate broker status/quantity semantics independently of eventual
+        # full fill-attribution; both snapshots must be internally coherent.
+        _validated_observation(prior_status='OUTCOME_UNKNOWN', prior_order_id=None,
+                               prior_filled=Decimal(0), quantity=intent.quantity,
+                               broker_id=older.order_id, broker_status=older.status,
+                               filled=older.filled_quantity,
+                               replacement_id=older.replaced_by_order_id)
+        _validated_observation(prior_status=STATUS_MAP[older.status],
+                               prior_order_id=older.order_id,
+                               prior_filled=older.filled_quantity,
+                               quantity=intent.quantity, broker_id=newer.order_id,
+                               broker_status=newer.status,
+                               filled=newer.filled_quantity,
+                               replacement_id=newer.replaced_by_order_id)
+        if older.status in STATUS_MAP and STATUS_MAP[older.status] in FINAL_STATES:
+            if older.status != newer.status or older.filled_quantity != newer.filled_quantity:
+                raise IntentIntegrityError('Final owned broker order regressed')
+        if older.replaced_by_order_id and older.replaced_by_order_id != newer.replaced_by_order_id:
+            raise IntentIntegrityError('Replacement successor changed')
+        if newer.filled_quantity < intent.observed_filled_quantity:
+            raise IntentIntegrityError('Broker fill quantity below journal record')
+
+    # Completed order evidence newer than the last durable checkpoint must be
+    # present in the scoped window. Older completed orders rely on broker
+    # retention and the previously validated journal event history.
+    anchor = journal._db.execute(
+        "SELECT revision FROM events WHERE action IN ('DISPATCH_PENDING','CONTINUITY_CHECKPOINT') ORDER BY revision DESC LIMIT 1"
+    ).fetchone()
+    anchor_revision = anchor[0] if anchor and journal.scan_checkpoint is not None else 0
+    for client_id, intent in local.items():
+        if (intent.broker_order_id and intent.status in
+                {'FILLED', 'BROKER_CANCELED', 'BROKER_EXPIRED', 'BROKER_REJECTED'}
+                and intent.revision > anchor_revision and client_id not in second
+                and scan_until is None):
+            raise IntentIntegrityError('Recently finalized broker order missing from discovery')
+
+    # An uncertain submission has no broker ID yet. Its discovery window may
+    # have fallen behind the checkpoint, so look it up by client ID on EVERY
+    # assessment (including catch-up), regardless of whether it was in the
+    # bounded history response. A not-found result NEVER resolves uncertainty.
+    rechecks = 0
+    directly_found: set[str] = set()
+    terminal_intents = {'FILLED', 'BROKER_CANCELED', 'BROKER_EXPIRED', 'BROKER_REJECTED'}
+    for client_id, intent in local.items():
+        needs_lookup = (intent.status in {'DISPATCH_PENDING', 'OUTCOME_UNKNOWN'}
+                        or (intent.broker_order_id is not None
+                            and intent.status not in terminal_intents))
+        if not needs_lookup:
+            continue
+        rechecks += 1
+        if rechecks > 100:
+            raise IntentIntegrityError('Unresolved order lookup budget exceeded')
+        try:
+            observed = broker.get_order_by_client_order_id(client_id)
+        except BrokerError as exc:
+            raise IntentIntegrityError('Unresolved order lookup unavailable') from exc
+        if observed is None:
+            if intent.broker_order_id is not None:
+                raise IntentIntegrityError('Previously observed broker order disappeared')
+            # Dispatch may have happened but Alpaca has not surfaced it yet.
+            continue
+        if (not isinstance(observed, Order) or observed.client_order_id != client_id
+                or not observed.order_id or observed.symbol != intent.symbol
+                or observed.side != intent.side or observed.quantity != intent.quantity
+                or observed.order_type != intent.order_type
+                or observed.time_in_force != intent.time_in_force
+                or (intent.broker_order_id is not None
+                    and observed.order_id != intent.broker_order_id)
+                or not isinstance(observed.filled_quantity, Decimal)
+                or not observed.filled_quantity.is_finite()
+                or observed.filled_quantity < intent.observed_filled_quantity):
+            raise IntentIntegrityError('Unresolved broker order identity or fills inconsistent')
+        _validated_observation(prior_status=intent.status,
+                               prior_order_id=intent.broker_order_id,
+                               prior_filled=intent.observed_filled_quantity,
+                               quantity=intent.quantity, broker_id=observed.order_id,
+                               broker_status=observed.status,
+                               filled=observed.filled_quantity,
+                               replacement_id=observed.replaced_by_order_id)
+        directly_found.add(client_id)
+        if client_id in second and _stable_identity(observed) != _stable_identity(second[client_id]):
+            raise IntentIntegrityError('Direct broker lookup contradicts scoped history')
+        if client_id not in second and journal.scan_checkpoint is None:
+            raise IntentIntegrityError('Unresolved broker order absent from initial scoped discovery')
+    unresolved = tuple(sorted(client_id for client_id, intent in local.items()
+                              if intent.status not in ('WITHDRAWN', 'FILLED', 'BROKER_CANCELED',
+                                                       'BROKER_EXPIRED', 'BROKER_REJECTED')))
+    owned = tuple(sorted({client_id for client_id in second if client_id.startswith(prefix)} | directly_found))
+    # Lag checkpoint behind scan-start broker time, not completion time.
+    proposed = (right - timedelta(seconds=30) if scan_until is not None
+                else broker_now - timedelta(seconds=30))
+    old_checkpoint = (datetime.fromisoformat(journal.scan_checkpoint.replace('Z','+00:00'))
+                      if journal.scan_checkpoint else None)
+    if old_checkpoint and proposed < old_checkpoint:
+        raise IntentIntegrityError('Broker time precedes discovery checkpoint')
+    return ContinuityReport(journal.journal_id, len(second), len(local), unresolved, owned,
+                            checkpoint=format_time(proposed))
