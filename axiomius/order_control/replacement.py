@@ -7,10 +7,9 @@ journal states, or authorizes dispatch.
 from __future__ import annotations
 
 from dataclasses import dataclass
-import json
-from decimal import Decimal
+from decimal import Decimal, DecimalException, Inexact, getcontext
 
-from broker.port import BrokerError, BrokerPort, Order
+from broker.port import Activity, BrokerError, BrokerPort, Order
 from order_control.journal import IntentIntegrityError, IntentJournal, STATUS_MAP
 
 
@@ -67,6 +66,10 @@ def assess_replacement_chain(journal: IntentJournal, broker: BrokerPort,
         raise IntentIntegrityError('Predecessor replacement linkage unavailable')
     if broker.venue != journal.venue:
         raise IntentIntegrityError('Replacement broker venue mismatch')
+    recorded_fill_owners = journal.observed_fill_owners()
+    quantity_math = getcontext().copy()
+    quantity_math.traps[Inexact] = True
+    zero = Decimal(0)
     try:
         account = broker.get_account()
         if account.account_id != journal.account_id or account.status != 'ACTIVE' or account.currency != 'USD':
@@ -89,14 +92,11 @@ def assess_replacement_chain(journal: IntentJournal, broker: BrokerPort,
                 or current.replaced_by_order_id != prior.replaced_by_order_id
                 or current.filled_quantity < prior.observed_filled_quantity):
             raise IntentIntegrityError('Replacement predecessor contradicts durable intent')
-        recorded = journal._db.execute(
-            "SELECT detail FROM events WHERE client_id=? AND action='OBSERVED' "
-            "ORDER BY revision DESC LIMIT 1", (predecessor_client_id,)).fetchone()
-        historical_fill_ids = set(json.loads(recorded[0])['fill_ids']) if recorded else set()
         ids: list[str] = []
         clients: list[str] = []
         activity_ids: set[str] = set()
-        total = Decimal(0)
+        recorded_quantities: dict[str, Decimal] = {}
+        total = zero
         seen: set[str] = set()
         while True:
             if current.order_id in seen or len(seen) >= 100:
@@ -115,30 +115,41 @@ def assess_replacement_chain(journal: IntentJournal, broker: BrokerPort,
             if current.status == 'partially_filled' and not Decimal(0) < current.filled_quantity < current.quantity:
                 raise IntentIntegrityError('Replacement partial status contradicts fills')
             activities = broker.get_activities(order_id=current.order_id)
-            local_ids: set[str] = set()
-            qty = Decimal(0)
+            qty = zero
+            recorded_qty = zero
             for a in activities:
-                if (not isinstance(a.activity_id, str) or not a.activity_id or a.activity_id in local_ids
+                if (not isinstance(a, Activity)
+                        or not isinstance(a.activity_id, str) or not a.activity_id
                         or a.activity_id in activity_ids or a.order_id != current.order_id
                         or a.symbol != prior.symbol or a.side != prior.side
                         or not isinstance(a.quantity, Decimal) or not a.quantity.is_finite() or a.quantity <= 0
                         or not isinstance(a.price, Decimal) or not a.price.is_finite() or a.price <= 0):
                     raise IntentIntegrityError('Replacement fill activity invalid or duplicated')
-                local_ids.add(a.activity_id)
+                recorded_order_id = recorded_fill_owners.get(a.activity_id)
+                if recorded_order_id is not None:
+                    if recorded_order_id != current.order_id:
+                        raise IntentIntegrityError('Recorded fill ID belongs to a different broker order')
+                    recorded_qty = quantity_math.add(recorded_qty, a.quantity)
                 activity_ids.add(a.activity_id)
-                qty += a.quantity
+                qty = quantity_math.add(qty, a.quantity)
             if qty != current.filled_quantity:
                 raise IntentIntegrityError('Replacement fill activity sum differs from broker order')
-            total += qty
+            total = quantity_math.add(total, qty)
+            recorded_quantities[current.order_id] = recorded_qty
             if current.status != 'replaced':
                 if current.replaced_by_order_id is not None:
                     raise IntentIntegrityError('Unexplained replacement successor identifier')
-                if not historical_fill_ids.issubset(activity_ids):
-                    raise IntentIntegrityError('Recorded predecessor fill evidence disappeared')
+                if any(order_id in seen and fill_id not in activity_ids
+                       for fill_id, order_id in recorded_fill_owners.items()):
+                    raise IntentIntegrityError('Recorded replacement-chain fill evidence disappeared')
+                for intent in journal.list_intents():
+                    if (intent.broker_order_id in recorded_quantities
+                            and recorded_quantities[intent.broker_order_id] != intent.observed_filled_quantity):
+                        raise IntentIntegrityError('Recorded replacement-chain fill quantity changed')
                 terminal = current.status in ('filled', 'canceled', 'expired', 'rejected')
                 return ReplacementEvidence(predecessor_client_id, tuple(ids), tuple(clients),
                                            total, tuple(sorted(activity_ids)), current.quantity,
-                                           current.quantity - current.filled_quantity,
+                                           quantity_math.subtract(current.quantity, current.filled_quantity),
                                            terminal)
             successor_id = current.replaced_by_order_id
             if not successor_id or successor_id == current.order_id:
@@ -149,3 +160,5 @@ def assess_replacement_chain(journal: IntentJournal, broker: BrokerPort,
             current = successor
     except BrokerError as exc:
         raise IntentIntegrityError('Replacement broker evidence unavailable') from exc
+    except DecimalException as exc:
+        raise IntentIntegrityError('Replacement share quantities cannot be reconciled exactly') from exc

@@ -14,7 +14,7 @@ import re
 from datetime import datetime, timezone, timedelta
 
 from dataclasses import dataclass, replace
-from decimal import Decimal
+from decimal import Decimal, DecimalException, Inexact, localcontext
 from pathlib import Path
 
 from broker.market_data import stock_symbol
@@ -66,6 +66,24 @@ def _canonical_decimal(value: Decimal) -> str:
 def _digest(prev: str, revision: int, client_id: str, action: str, detail: str) -> str:
     raw = json.dumps([prev, revision, client_id, action, detail], separators=(',', ':'), ensure_ascii=True)
     return hashlib.sha256(raw.encode('utf-8')).hexdigest()
+
+
+def _validated_fill_ids(fill_ids: object, filled: Decimal) -> set[str]:
+    if (not isinstance(fill_ids, list)
+            or any(not isinstance(fill_id, str) or not fill_id for fill_id in fill_ids)):
+        raise IntentIntegrityError('Invalid observed fill IDs')
+    unique_ids = set(fill_ids)
+    if len(unique_ids) != len(fill_ids):
+        raise IntentIntegrityError('Duplicate observed fill ID')
+    if bool(unique_ids) != (filled > 0):
+        raise IntentIntegrityError('Observed fill IDs disagree with filled quantity')
+    return unique_ids
+
+
+def _bind_fill_owners(owners: dict[str, str], broker_order_id: str, fill_ids: set[str]) -> None:
+    for fill_id in fill_ids:
+        if owners.setdefault(fill_id, broker_order_id) != broker_order_id:
+            raise IntentIntegrityError('Recorded fill ID belongs to a different broker order')
 
 
 # One contract controls live observations and audit-history reconstruction.
@@ -286,8 +304,8 @@ class IntentJournal:
         """Generate a collision-resistant, journal-scoped ID; no broker side effects."""
         return 'ax' + self.journal_id + '-' + secrets.token_hex(8)
 
-    def _verify_events(self):
-        """Validate chained events and reconstruct each materialized intent row.
+    def _verify_events(self) -> dict[str, str]:
+        """Validate chained events, reconstruct intent rows, and recover fill ownership.
 
         This detects accidental corruption or uncoordinated database edits, but
         a SHA256 chain is not a digital signature or tamper-proof external log.
@@ -296,6 +314,7 @@ class IntentJournal:
         count = 0
         materialized = {}
         fill_history = {}
+        fill_owners: dict[str, str] = {}
         last_checkpoint = None
         for rev, client_id, action, detail, predecessor, value in self._db.execute(
             'SELECT revision,client_id,action,detail,previous_hash,event_hash FROM events ORDER BY revision'
@@ -377,23 +396,20 @@ class IntentJournal:
                         broker_id=evidence['order_id']
                         broker_status=evidence['status']
                         filled=_canonical_decimal(Decimal(evidence['filled_quantity']))
-                        fill_ids=evidence['fill_ids']
                         replacement_id=evidence['replaced_by_order_id']
-                        if not isinstance(fill_ids,list) or any(not isinstance(x,str) or not x for x in fill_ids) or len(fill_ids)!=len(set(fill_ids)):
-                            raise ValueError('Invalid observed fills')
                         mapped=_validated_observation(
                             prior_status=row[5], prior_order_id=row[6],
                             prior_filled=Decimal(row[7]), quantity=Decimal(row[2]),
                             broker_id=broker_id, broker_status=broker_status,
                             filled=Decimal(filled), replacement_id=replacement_id)
-                        if not fill_history[client_id].issubset(set(fill_ids)):
+                        fill_ids = _validated_fill_ids(evidence['fill_ids'], Decimal(filled))
+                        if not fill_history[client_id].issubset(fill_ids):
                             raise ValueError('Previously recorded fill disappeared')
-                        if Decimal(filled) > 0 and not fill_ids:
-                            raise ValueError('Nonzero filled quantity without any fill IDs')
-                        fill_history[client_id] = set(fill_ids)
+                        _bind_fill_owners(fill_owners, broker_id, fill_ids)
+                        fill_history[client_id] = fill_ids
                         if row[5]=='REPLACED_REVIEW_REQUIRED' and row[9] != replacement_id:
                             raise ValueError('Replacement link changed')
-                    except (TypeError,ValueError,KeyError) as exc:
+                    except (TypeError, ValueError, KeyError, DecimalException) as exc:
                         raise IntentIntegrityError('Invalid broker observation evidence') from exc
                     row[5],row[6],row[7],row[9]=mapped,broker_id,filled,replacement_id
                 else:
@@ -410,6 +426,7 @@ class IntentJournal:
             expected=materialized.get(client_id)
             if expected is None or [symbol,side,qty,order_type,tif,status,broker_id,filled,rev,replacement_id]!=expected:
                 raise IntentIntegrityError('Journal materialized state differs from event history')
+        return fill_owners
 
     def _event(self, client_id: str | None, action: str, detail: str) -> int:
         row = self._db.execute('SELECT revision,event_hash FROM events ORDER BY revision DESC LIMIT 1').fetchone()
@@ -433,6 +450,10 @@ class IntentJournal:
         if self._row(client_id) is None:
             raise IntentIntegrityError('Unknown order intent')
         return tuple(self._db.execute('SELECT revision,action,detail FROM events WHERE client_id=? ORDER BY revision', (client_id,)))
+
+    def observed_fill_owners(self) -> dict[str, str]:
+        """Return the verified OBSERVED history's fill IDs and their broker order IDs."""
+        return self._verify_events()
 
     def journal_events(self) -> tuple[tuple[int, str, str], ...]:
         """Global operational events; never attributed to a trading intent."""
@@ -610,9 +631,14 @@ class IntentJournal:
         if account.account_id != self.account_id or account.status != 'ACTIVE':
             raise IntentIntegrityError('Broker account mismatch or inactive')
         try:
-            order, fills = reconcile_order_fills(broker, client_id)
+            with localcontext() as quantity_math:
+                quantity_math.traps[Inexact] = True
+                order, fills = reconcile_order_fills(broker, client_id)
+                filled_quantity = _canonical_decimal(order.filled_quantity)
         except BrokerError as exc:
             raise IntentIntegrityError('Broker outcome or fill evidence not conclusively verified') from exc
+        except DecimalException as exc:
+            raise IntentIntegrityError('Observed fill quantities cannot be reconciled exactly') from exc
         if (order.symbol != old.symbol or order.side != old.side or order.quantity != old.quantity
                 or order.order_type != old.order_type or order.time_in_force != old.time_in_force):
             raise IntentIntegrityError('Broker order terms differ from durable intent')
@@ -628,27 +654,25 @@ class IntentJournal:
             replacement_id=order.replaced_by_order_id)
         if old.status == 'REPLACED_REVIEW_REQUIRED' and old.replaced_by_order_id != order.replaced_by_order_id:
             raise IntentIntegrityError('Replacement identity changed')
-        last_fills = self._db.execute(
-            "SELECT detail FROM events WHERE client_id=? AND action='OBSERVED' ORDER BY revision DESC LIMIT 1",
-            (client_id,)).fetchone()
-        if last_fills:
-            historical_ids = set(json.loads(last_fills[0])['fill_ids'])
-            if not historical_ids.issubset({a.activity_id for a in fills}):
-                raise IntentIntegrityError('Previously observed fill IDs disappeared')
-        detail = json.dumps({'order_id':order.order_id,'status':order.status,'filled_quantity':_canonical_decimal(order.filled_quantity),
-                             'fill_ids':sorted(a.activity_id for a in fills),
+        fill_ids = _validated_fill_ids([a.activity_id for a in fills], order.filled_quantity)
+        detail = json.dumps({'order_id':order.order_id,'status':order.status,'filled_quantity':filled_quantity,
+                             'fill_ids':sorted(fill_ids),
                              'replaced_by_order_id':order.replaced_by_order_id}, sort_keys=True, separators=(',', ':'))
         self._db.execute('BEGIN IMMEDIATE')
         try:
             fresh = self._row(client_id)
             if fresh != old:
                 raise IntentIntegrityError('Intent changed during broker observation')
+            fill_owners = self._verify_events()
+            _bind_fill_owners(fill_owners, order.order_id, fill_ids)
             last = self._db.execute("SELECT detail FROM events WHERE client_id=? AND action='OBSERVED' ORDER BY revision DESC LIMIT 1", (client_id,)).fetchone()
+            if last and not set(json.loads(last[0])['fill_ids']).issubset(fill_ids):
+                raise IntentIntegrityError('Previously observed fill IDs disappeared')
             if last and last[0] == detail and old.status == status:
                 result = old
             else:
                 self._db.execute('UPDATE intents SET status=?,broker_order_id=?,observed_filled_quantity=?,replaced_by_order_id=? WHERE client_id=?',
-                                 (status,order.order_id,_canonical_decimal(order.filled_quantity),order.replaced_by_order_id,client_id))
+                                 (status,order.order_id,filled_quantity,order.replaced_by_order_id,client_id))
                 self._event(client_id, 'OBSERVED', detail)
                 result = self._row(client_id)
             self._db.execute('COMMIT')
