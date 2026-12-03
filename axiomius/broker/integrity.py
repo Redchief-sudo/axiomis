@@ -2,7 +2,7 @@
 from dataclasses import dataclass
 from decimal import Decimal
 
-from broker.port import BrokerError, BrokerPort, OrderOutcomeUnknown
+from broker.port import Activity, BrokerError, BrokerPort, Order, OrderOutcomeUnknown
 
 
 @dataclass(frozen=True)
@@ -63,7 +63,7 @@ def recover_by_client_order_id(broker: BrokerPort, client_order_id: str):
         raise OrderOutcomeUnknown('Could not conclusively recover order') from exc
     if order is None:
         raise OrderOutcomeUnknown('Order not found; outcome remains unknown')
-    if order.client_order_id != client_order_id:
+    if not isinstance(order, Order) or order.client_order_id != client_order_id:
         raise BrokerError('Broker returned wrong client order ID')
     return order
 
@@ -75,10 +75,17 @@ def reconcile_order_fills(broker: BrokerPort, client_order_id: str):
     misconduct or authority to correct broker-side state.
     """
     order = recover_by_client_order_id(broker, client_order_id)
-    if order.quantity <= 0 or order.filled_quantity < 0 or order.filled_quantity > order.quantity:
-        raise BrokerError('Invalid broker order quantities')
-    fills = [a for a in broker.get_activities(order_id=order.order_id) if a.order_id == order.order_id]
-    if any(a.symbol != order.symbol or a.side != order.side or a.quantity <= 0 or a.price <= 0 for a in fills):
+    if (not isinstance(order.order_id, str) or not order.order_id
+            or not isinstance(order.quantity, Decimal) or not order.quantity.is_finite()
+            or not isinstance(order.filled_quantity, Decimal) or not order.filled_quantity.is_finite()
+            or order.quantity <= 0 or not 0 <= order.filled_quantity <= order.quantity):
+        raise BrokerError('Invalid broker order identity or quantities')
+    fills = broker.get_activities(order_id=order.order_id)
+    if any(not isinstance(a, Activity) or a.order_id != order.order_id
+           or a.symbol != order.symbol or a.side != order.side
+           or not isinstance(a.quantity, Decimal) or not a.quantity.is_finite() or a.quantity <= 0
+           or not isinstance(a.price, Decimal) or not a.price.is_finite() or a.price <= 0
+           for a in fills):
         raise BrokerError('Broker fill identity or quantity mismatch')
     if sum((a.quantity for a in fills), Decimal('0')) != order.filled_quantity:
         raise BrokerError('Broker order and fill activity disagreement')

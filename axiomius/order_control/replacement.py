@@ -66,7 +66,8 @@ def assess_replacement_chain(journal: IntentJournal, broker: BrokerPort,
         raise IntentIntegrityError('Predecessor replacement linkage unavailable')
     if broker.venue != journal.venue:
         raise IntentIntegrityError('Replacement broker venue mismatch')
-    recorded_fill_owners = journal.observed_fill_owners()
+    recorded_fills = journal.observed_fills()
+    legacy_orders = {fill.broker_order_id for fill in recorded_fills.values() if fill.quantity is None}
     quantity_math = getcontext().copy()
     quantity_math.traps[Inexact] = True
     zero = Decimal(0)
@@ -95,12 +96,13 @@ def assess_replacement_chain(journal: IntentJournal, broker: BrokerPort,
         ids: list[str] = []
         clients: list[str] = []
         activity_ids: set[str] = set()
-        recorded_quantities: dict[str, Decimal] = {}
         total = zero
         seen: set[str] = set()
         while True:
             if current.order_id in seen or len(seen) >= 100:
                 raise IntentIntegrityError('Replacement chain cycle or depth budget exceeded')
+            if current.order_id in legacy_orders:
+                raise IntentIntegrityError('Legacy fill quantity is unverified for a replacement-chain order')
             seen.add(current.order_id)
             ids.append(current.order_id)
             clients.append(current.client_order_id)
@@ -116,7 +118,6 @@ def assess_replacement_chain(journal: IntentJournal, broker: BrokerPort,
                 raise IntentIntegrityError('Replacement partial status contradicts fills')
             activities = broker.get_activities(order_id=current.order_id)
             qty = zero
-            recorded_qty = zero
             for a in activities:
                 if (not isinstance(a, Activity)
                         or not isinstance(a.activity_id, str) or not a.activity_id
@@ -125,27 +126,23 @@ def assess_replacement_chain(journal: IntentJournal, broker: BrokerPort,
                         or not isinstance(a.quantity, Decimal) or not a.quantity.is_finite() or a.quantity <= 0
                         or not isinstance(a.price, Decimal) or not a.price.is_finite() or a.price <= 0):
                     raise IntentIntegrityError('Replacement fill activity invalid or duplicated')
-                recorded_order_id = recorded_fill_owners.get(a.activity_id)
-                if recorded_order_id is not None:
-                    if recorded_order_id != current.order_id:
+                recorded = recorded_fills.get(a.activity_id)
+                if recorded is not None:
+                    if recorded.broker_order_id != current.order_id:
                         raise IntentIntegrityError('Recorded fill ID belongs to a different broker order')
-                    recorded_qty = quantity_math.add(recorded_qty, a.quantity)
+                    if recorded.quantity != a.quantity:
+                        raise IntentIntegrityError('Recorded replacement-chain fill quantity changed')
                 activity_ids.add(a.activity_id)
                 qty = quantity_math.add(qty, a.quantity)
             if qty != current.filled_quantity:
                 raise IntentIntegrityError('Replacement fill activity sum differs from broker order')
             total = quantity_math.add(total, qty)
-            recorded_quantities[current.order_id] = recorded_qty
             if current.status != 'replaced':
                 if current.replaced_by_order_id is not None:
                     raise IntentIntegrityError('Unexplained replacement successor identifier')
-                if any(order_id in seen and fill_id not in activity_ids
-                       for fill_id, order_id in recorded_fill_owners.items()):
+                if any(fill.broker_order_id in seen and fill_id not in activity_ids
+                       for fill_id, fill in recorded_fills.items()):
                     raise IntentIntegrityError('Recorded replacement-chain fill evidence disappeared')
-                for intent in journal.list_intents():
-                    if (intent.broker_order_id in recorded_quantities
-                            and recorded_quantities[intent.broker_order_id] != intent.observed_filled_quantity):
-                        raise IntentIntegrityError('Recorded replacement-chain fill quantity changed')
                 terminal = current.status in ('filled', 'canceled', 'expired', 'rejected')
                 return ReplacementEvidence(predecessor_client_id, tuple(ids), tuple(clients),
                                            total, tuple(sorted(activity_ids)), current.quantity,

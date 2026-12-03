@@ -26,7 +26,7 @@ class ReplacementChainTests(unittest.TestCase):
         self.j = IntentJournal(self.path, venue='simulated', account_id='SIM-ACCOUNT')
         self.addCleanup(self.j.close)
 
-    def prepare_chain(self, *, filled='0'):
+    def prepare_chain(self, *, filled='0', predecessor_fills=None):
         req = OrderRequest(self.j.new_client_order_id(), 'SPY', 'buy', Decimal('5'))
         self.j.prepare(req)
         self.req = req
@@ -34,8 +34,10 @@ class ReplacementChainTests(unittest.TestCase):
         self.broker.orders[req.client_order_id] = replace(
             predecessor, status='replaced', replaced_by_order_id='SIM-SECOND',
             filled_quantity=Decimal(filled))
-        if Decimal(filled):
-            self.broker.activities.append(self.activity('FILL-x', predecessor.order_id, filled))
+        if predecessor_fills is None:
+            predecessor_fills = (('FILL-x', filled),) if Decimal(filled) else ()
+        self.broker.activities.extend(self.activity(fill_id, predecessor.order_id, qty)
+                                      for fill_id, qty in predecessor_fills)
         self.j.reconcile_observed(self.broker, req.client_order_id)
         self.add_successor()
 
@@ -59,6 +61,26 @@ class ReplacementChainTests(unittest.TestCase):
 
     def assess(self):
         return assess_replacement_chain(self.j, self.broker, self.req.client_order_id)
+
+    def rewrite_last_observation(self, edit):
+        """Construct a deterministic historical event fixture using a scratch journal."""
+        self.j.close()
+        with closing(sqlite3.connect(self.path)) as conn, conn:
+            rev, client_id, action, detail, predecessor = conn.execute(
+                "SELECT revision,client_id,action,detail,previous_hash "
+                "FROM events ORDER BY revision DESC LIMIT 1"
+            ).fetchone()
+            self.assertEqual(action, 'OBSERVED')
+            evidence = json.loads(detail)
+            edit(evidence)
+            detail = json.dumps(evidence, sort_keys=True, separators=(',', ':'))
+            conn.execute('UPDATE events SET detail=?,event_hash=? WHERE revision=?',
+                         (detail, _digest(predecessor, rev, client_id, action, detail), rev))
+        return detail
+
+    @staticmethod
+    def legacy_observation(evidence):
+        evidence['fill_ids'] = [fill_id for fill_id, _ in evidence.pop('fills')]
 
     def test_larger_successor_does_not_release_or_reduce_reservation(self):
         self.prepare_chain()
@@ -191,6 +213,131 @@ class ReplacementChainTests(unittest.TestCase):
         with self.assertRaisesRegex(IntentIntegrityError, 'fill quantity changed'):
             self.assess()
 
+    def test_equal_total_fill_quantity_swap_refused_before_and_after_restart(self):
+        self.prepare_chain(filled='1', predecessor_fills=(('FILL-A', '0.4'), ('FILL-B', '0.6')))
+        client_id = self.req.client_order_id
+        record = self.j.get(client_id)
+        event_history = self.j.events(client_id)
+        self.assertEqual(self.assess().filled_shares, Decimal('1'))
+        self.broker.activities[:] = [self.activity('FILL-A', 'SIM-1', '0.6'),
+                                    self.activity('FILL-B', 'SIM-1', '0.4')]
+
+        def assert_unchanged_after_refusal(journal, phase):
+            with self.subTest(operation='assess replacement', phase=phase):
+                with self.assertRaisesRegex(IntentIntegrityError, 'fill quantity changed'):
+                    assess_replacement_chain(journal, self.broker, client_id)
+            with self.subTest(operation='record observation', phase=phase):
+                with self.assertRaisesRegex(IntentIntegrityError, 'fill quantity changed'):
+                    journal.reconcile_observed(self.broker, client_id)
+            self.assertEqual(journal.get(client_id), record)
+            self.assertEqual(journal.events(client_id), event_history)
+
+        assert_unchanged_after_refusal(self.j, 'before restart')
+        self.j.close()
+        with IntentJournal(self.path, venue='simulated', account_id='SIM-ACCOUNT') as reopened:
+            assert_unchanged_after_refusal(reopened, 'after restart')
+
+    def test_quantity_evidence_preserves_exact_totals_through_growth_and_retry(self):
+        self.prepare_chain(filled='1', predecessor_fills=(
+            ('FILL-A', '0.123456789'), ('FILL-B', '0.876543211'),
+        ))
+        client_id = self.prepare_local_successor('FILL-C')
+        self.j.reconcile_observed(self.broker, client_id)
+        order = self.broker.orders[client_id]
+        self.broker.orders[client_id] = replace(order, filled_quantity=Decimal('0.300000001'))
+        self.broker.activities.append(self.activity('FILL-D', order.order_id, '0.100000001'))
+        record = self.j.reconcile_observed(self.broker, client_id)
+        events = self.j.events(client_id)
+        self.assertEqual(record.observed_filled_quantity, Decimal('0.300000001'))
+        self.assertEqual(json.loads(events[-1][2])['fills'],
+                         [['FILL-C', '0.2'], ['FILL-D', '0.100000001']])
+        self.broker.activities.reverse()
+        self.broker.activities[1] = replace(self.broker.activities[1], quantity=Decimal('0.2000'))
+        self.j.close()
+        with IntentJournal(self.path, venue='simulated', account_id='SIM-ACCOUNT') as reopened:
+            self.assertEqual(reopened.reconcile_observed(self.broker, client_id), record)
+            self.assertEqual(reopened.events(client_id), events)
+            result = assess_replacement_chain(reopened, self.broker, self.req.client_order_id)
+            self.assertEqual(result.filled_shares, Decimal('1.300000001'))
+            self.assertEqual(result.successor_remaining_shares, Decimal('2.699999999'))
+            self.assertFalse(result.release_authorized)
+            self.assertFalse(result.dispatch_authorized)
+
+    def test_legacy_filled_order_remains_readable_but_cannot_be_backfilled(self):
+        self.prepare_chain(filled='1', predecessor_fills=(('FILL-A', '0.4'), ('FILL-B', '0.6')))
+        client_id = self.req.client_order_id
+        legacy_detail = self.rewrite_last_observation(self.legacy_observation)
+        with IntentJournal(self.path, venue='simulated', account_id='SIM-ACCOUNT') as reopened:
+            self.assertEqual(reopened.get(client_id).observed_filled_quantity, Decimal('1'))
+            self.assertEqual(reopened.observed_fill_owners(), {'FILL-A': 'SIM-1', 'FILL-B': 'SIM-1'})
+            self.assertTrue(all(fill.quantity is None for fill in reopened.observed_fills().values()))
+            with self.assertRaisesRegex(IntentIntegrityError, 'Legacy fill quantity is unverified'):
+                assess_replacement_chain(reopened, self.broker, client_id)
+            with self.assertRaisesRegex(IntentIntegrityError, 'Legacy fill quantity is unverified'):
+                reopened.reconcile_observed(self.broker, client_id)
+            self.assertEqual(len(reopened.events(client_id)), 2)
+            self.assertEqual(reopened.events(client_id)[-1][2], legacy_detail)
+            new_request = OrderRequest(reopened.new_client_order_id(), 'SPY', 'buy', Decimal('1'))
+            reopened.prepare(new_request)
+            self.broker.submit_order(new_request)
+            self.broker.fill(new_request.client_order_id, Decimal('0.2'), Decimal('100'))
+            fresh_fill_id = self.broker.activities[-1].activity_id
+            self.assertEqual(reopened.reconcile_observed(self.broker, new_request.client_order_id)
+                             .observed_filled_quantity, Decimal('0.2'))
+            self.assertIsNone(reopened.observed_fills()['FILL-A'].quantity)
+        with IntentJournal(self.path, venue='simulated', account_id='SIM-ACCOUNT') as reopened:
+            self.assertEqual(reopened.events(client_id)[-1][2], legacy_detail)
+            self.assertIsNone(reopened.observed_fills()['FILL-A'].quantity)
+            self.assertEqual(reopened.observed_fills()[fresh_fill_id].quantity, Decimal('0.2'))
+
+    def test_legacy_zero_fill_observation_can_be_followed_by_quantity_evidence(self):
+        self.prepare_chain()
+        client_id = self.req.client_order_id
+        legacy_detail = self.rewrite_last_observation(self.legacy_observation)
+        with IntentJournal(self.path, venue='simulated', account_id='SIM-ACCOUNT') as reopened:
+            self.assertEqual(assess_replacement_chain(reopened, self.broker, client_id).filled_shares,
+                             Decimal('0'))
+            reopened.reconcile_observed(self.broker, client_id)
+            events = reopened.events(client_id)
+            self.assertEqual(events[-2][2], legacy_detail)
+            self.assertEqual(json.loads(events[-1][2])['fills'], [])
+        with IntentJournal(self.path, venue='simulated', account_id='SIM-ACCOUNT') as reopened:
+            self.assertEqual(reopened.events(client_id), events)
+            self.assertEqual(reopened.observed_fills(), {})
+
+    def test_reopen_rejects_downgraded_observation_after_quantity_evidence(self):
+        self.prepare_chain(filled='0.1')
+        successor_client_id = self.prepare_local_successor('FILL-y')
+        self.j.reconcile_observed(self.broker, successor_client_id)
+        self.rewrite_last_observation(self.legacy_observation)
+        with self.assertRaisesRegex(IntentIntegrityError, 'Legacy observation follows'):
+            with IntentJournal(self.path, venue='simulated', account_id='SIM-ACCOUNT'):
+                self.fail('Journal reopened after a downgrade in observation evidence')
+
+    def test_reopen_refuses_historical_quantity_swap_with_valid_event_hash(self):
+        self.prepare_chain()
+        client_id = self.prepare_local_successor('FILL-A')
+        self.j.reconcile_observed(self.broker, client_id)
+        order = self.broker.orders[client_id]
+        self.broker.orders[client_id] = replace(order, filled_quantity=Decimal('0.5'))
+        self.broker.activities.append(self.activity('FILL-B', order.order_id, '0.3'))
+        self.j.reconcile_observed(self.broker, client_id)
+        self.rewrite_last_observation(lambda evidence: evidence.update(
+            fills=[['FILL-A', '0.3'], ['FILL-B', '0.2']],
+        ))
+        with self.assertRaisesRegex(IntentIntegrityError, 'fill quantity changed'):
+            with IntentJournal(self.path, venue='simulated', account_id='SIM-ACCOUNT'):
+                self.fail('Journal reopened with conflicting per-fill quantities')
+
+    def test_reopen_requires_per_fill_quantities_to_conserve_observed_total(self):
+        self.prepare_chain(filled='1', predecessor_fills=(('FILL-A', '0.4'), ('FILL-B', '0.6')))
+        self.rewrite_last_observation(lambda evidence: evidence.update(
+            fills=[['FILL-A', '0.4'], ['FILL-B', '0.600000001']],
+        ))
+        with self.assertRaisesRegex(IntentIntegrityError, 'disagree with filled quantity'):
+            with IntentJournal(self.path, venue='simulated', account_id='SIM-ACCOUNT'):
+                self.fail('Journal reopened with a nonconserving quantity total')
+
     def test_journal_refuses_duplicate_and_cross_order_ids_without_writing(self):
         self.prepare_chain(filled='0.1')
         client_id = self.prepare_local_successor('FILL-x')
@@ -206,20 +353,26 @@ class ReplacementChainTests(unittest.TestCase):
         self.assertEqual(self.j.reconcile_observed(self.broker, client_id).observed_filled_quantity,
                          Decimal('0.2'))
 
+    def test_journal_refuses_mis_scoped_or_non_decimal_activities_without_writing(self):
+        self.prepare_chain()
+        client_id = self.prepare_local_successor('FILL-y')
+        activity = self.broker.activities[0]
+        events = self.j.events(client_id)
+        record = self.j.get(client_id)
+        for invalid in ((activity, replace(activity, activity_id='FILL-other', order_id='SIM-1')),
+                        (replace(activity, quantity=0.2),)):
+            with self.subTest(invalid=invalid):
+                self.broker.get_activities = lambda *, order_id: invalid
+                with self.assertRaisesRegex(IntentIntegrityError, 'not conclusively verified'):
+                    self.j.reconcile_observed(self.broker, client_id)
+                self.assertEqual(self.j.events(client_id), events)
+                self.assertEqual(self.j.get(client_id), record)
+
     def test_restart_refuses_historical_conflict_with_valid_event_hash(self):
         self.prepare_chain(filled='0.1')
         client_id = self.prepare_local_successor('FILL-y')
         self.j.reconcile_observed(self.broker, client_id)
-        self.j.close()
-        with closing(sqlite3.connect(self.path)) as conn, conn:
-            rev, detail, predecessor = conn.execute(
-                "SELECT revision,detail,previous_hash FROM events ORDER BY revision DESC LIMIT 1"
-            ).fetchone()
-            evidence = json.loads(detail)
-            evidence['fill_ids'] = ['FILL-x']
-            detail = json.dumps(evidence, sort_keys=True, separators=(',', ':'))
-            conn.execute('UPDATE events SET detail=?,event_hash=? WHERE revision=?',
-                         (detail, _digest(predecessor, rev, client_id, 'OBSERVED', detail), rev))
+        self.rewrite_last_observation(lambda evidence: evidence.update(fills=[['FILL-x', '0.2']]))
         with self.assertRaisesRegex(IntentIntegrityError, 'different broker order'):
             with IntentJournal(self.path, venue='simulated', account_id='SIM-ACCOUNT'):
                 self.fail('Journal reopened with conflicting fill owners')
