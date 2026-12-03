@@ -18,7 +18,7 @@ from broker import inspect
 from broker.alpaca_paper import AlpacaPaperReadOnly
 from broker.integrity import inspect_order_by_id
 from broker.port import (BrokerAuthenticationError, BrokerEvidenceError, BrokerNotFound,
-                         BrokerPort, BrokerUnavailable, OrderRequest, Quote, TradingDisabled)
+                         BrokerPort, BrokerUnavailable, Order, OrderRequest, Quote, TradingDisabled)
 from broker.simulated import SimulatedBroker
 from order_control.exposure import assess_exposure
 from order_control.journal import IntentIntegrityError, IntentJournal
@@ -97,6 +97,11 @@ class AlpacaOrderIdLookupTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     self.broker.get_order_by_id(invalid)
         self.assertEqual(self.requests, [])
+
+    def test_shared_inspection_accepts_alpaca_uuid_case_alias(self):
+        order = inspect_order_by_id(self.broker, ORDER_ID.upper(), expected_account_id=ACCOUNT_ID)
+        self.assertEqual(order.order_id, ORDER_ID)
+        self.assertEqual(self.requests, [(ACCOUNT_PATH, ''), (ORDER_PATH, 'nested=false')])
 
     def test_404_is_inconclusive_and_distinct_from_unavailability_or_auth(self):
         for fault, expected in (
@@ -255,6 +260,79 @@ class AlpacaOrderIdLookupTests(unittest.TestCase):
             self.broker.cancel_order(ORDER_ID)
         with self.assertRaises(TradingDisabled):
             self.broker.submit_order(OrderRequest('fixture-only', 'SPY', 'buy', Decimal('1')))
+
+
+class UnvalidatedLookupBroker(SimulatedBroker):
+    """A conforming test port that can return inconsistent lookup responses."""
+
+    def __init__(self, response: Order):
+        super().__init__()
+        self.response = response
+
+    def get_order_by_id(self, order_id: str) -> Order:
+        return self.response
+
+
+class BrokerNeutralOrderIdLookupTests(unittest.TestCase):
+    def setUp(self):
+        self.order = Order('Broker-Order-X', 'fixture-client', 'SPY', 'buy', Decimal('2.5'),
+                           Decimal('0'), 'new', None, order_type='market', time_in_force='day')
+        self.broker = UnvalidatedLookupBroker(self.order)
+
+    def test_shared_inspection_refuses_unvalidated_orders_and_retains_obligations(self):
+        self.assertIsInstance(self.broker, BrokerPort)
+        inconsistent = (
+            (replace(self.order, order_id='Broker-Order-Y'), 'different order ID'),
+            (replace(self.order, order_id='broker-order-x'), 'different order ID'),
+            (replace(self.order, status='unknown'), 'status'),
+            (replace(self.order, status='filled', filled_quantity=Decimal('1'),
+                     filled_avg_price=Decimal('100')), 'contradicts filled quantity'),
+            (replace(self.order, status='replaced', replaced_by_order_id=self.order.order_id),
+             'replacement link'),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'fixture.sqlite'
+            binding = {'venue': self.broker.venue, 'account_id': 'SIM-ACCOUNT'}
+            with IntentJournal(path, **binding) as journal:
+                client_id = journal.new_client_order_id()
+                journal.prepare(OrderRequest(client_id, 'SPY', 'buy', Decimal('2.5')))
+                original = journal.mark_external_outcome_unknown(client_id, evidence_reference='fixture timeout')
+                events = journal.events(client_id)
+                before = assess_exposure(journal, self.broker)
+                with patch.object(self.broker, 'submit_order', side_effect=AssertionError('dispatch')) as submit, \
+                     patch.object(self.broker, 'cancel_order', side_effect=AssertionError('cancel')) as cancel:
+                    for response, message in inconsistent:
+                        with self.subTest(response=response):
+                            self.broker.response = response
+                            with self.assertRaisesRegex(BrokerEvidenceError, message):
+                                inspect_order_by_id(self.broker, self.order.order_id,
+                                                    expected_account_id='SIM-ACCOUNT')
+                    submit.assert_not_called()
+                    cancel.assert_not_called()
+                self.assertEqual(journal.get(client_id), original)
+                self.assertEqual(journal.events(client_id), events)
+            with IntentJournal(path, **binding) as reopened:
+                self.assertEqual(reopened.get(client_id), original)
+                self.assertEqual(original.status, 'OUTCOME_UNKNOWN')
+                self.assertEqual(reopened.events(client_id), events)
+                after = assess_exposure(reopened, self.broker)
+                self.assertEqual(after, before)
+                self.assertEqual(after.journal_potential_buy_shares, (('SPY', Decimal('2.5')),))
+                self.assertFalse(after.dispatch_authorized)
+
+    def test_shared_inspection_accepts_valid_unvalidated_order(self):
+        result = inspect_order_by_id(self.broker, self.order.order_id, expected_account_id='SIM-ACCOUNT')
+        self.assertIs(result, self.order)
+
+    def test_uuid_case_alias_cannot_hide_contradictory_replacement_links(self):
+        order = replace(self.order, order_id=ORDER_ID, status='replaced')
+        for response in (replace(order, replaced_by_order_id=ORDER_ID.upper()),
+                         replace(order, replaced_by_order_id=SUCCESSOR_ID,
+                                 replaces_order_id=SUCCESSOR_ID.upper())):
+            with self.subTest(response=response):
+                self.broker.response = response
+                with self.assertRaisesRegex(BrokerEvidenceError, 'replacement link'):
+                    inspect_order_by_id(self.broker, ORDER_ID, expected_account_id='SIM-ACCOUNT')
 
 
 class SimulatedOrderIdLookupTests(unittest.TestCase):

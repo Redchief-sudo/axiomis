@@ -1,6 +1,7 @@
 """Read-only reconciliation and ambiguous-order recovery without side effects."""
 from dataclasses import dataclass
 from decimal import Decimal
+from uuid import UUID
 
 from broker.port import (Account, Activity, BrokerError, BrokerEvidenceError, BrokerNotFound,
                          BrokerPort, BrokerUnavailable, Order, OrderOutcomeUnknown)
@@ -19,9 +20,24 @@ def _nonempty_text(value: object) -> bool:
     return isinstance(value, str) and bool(value) and value == value.strip()
 
 
+def _same_order_id(left: str, right: str) -> bool:
+    """Match opaque IDs exactly and allow case aliases of hyphenated UUIDs."""
+    if left == right:
+        return True
+    normalized = left.lower()
+    if normalized != right.lower():
+        return False
+    try:
+        return str(UUID(normalized)) == normalized
+    except ValueError:
+        return False
+
+
 def validate_order_lookup(order: Order, order_id: str) -> Order:
     """Check a direct lookup's identity and internally coherent observation."""
-    if not isinstance(order, Order) or order.order_id != order_id:
+    if not isinstance(order, Order):
+        raise BrokerEvidenceError('Broker returned invalid order evidence')
+    if not _nonempty_text(order.order_id) or not _same_order_id(order.order_id, order_id):
         raise BrokerEvidenceError('Broker returned a different order ID')
     if (not all(_nonempty_text(value) for value in (order.client_order_id, order.symbol,
                                                      order.order_type, order.time_in_force))
@@ -44,9 +60,9 @@ def validate_order_lookup(order: Order, order_id: str) -> Order:
         raise BrokerEvidenceError('Invalid or missing broker average fill price')
     successor, predecessor = order.replaced_by_order_id, order.replaces_order_id
     for link in (successor, predecessor):
-        if link is not None and (not _nonempty_text(link) or link == order_id):
+        if link is not None and (not _nonempty_text(link) or _same_order_id(link, order_id)):
             raise BrokerEvidenceError('Invalid broker replacement link')
-    if successor is not None and successor == predecessor:
+    if successor is not None and predecessor is not None and _same_order_id(successor, predecessor):
         raise BrokerEvidenceError('Broker replacement links identify the same order')
     if (successor is not None) != (order.status == 'replaced'):
         raise BrokerEvidenceError('Broker replacement status and successor link disagree')
@@ -64,10 +80,7 @@ def inspect_order_by_id(broker: BrokerPort, order_id: str, *, expected_account_i
     if (not isinstance(account, Account) or account.account_id != expected_account_id
             or account.status != 'ACTIVE' or account.currency != 'USD'):
         raise BrokerEvidenceError('Broker account does not match the expected active USD account')
-    order = broker.get_order_by_id(order_id)
-    if not isinstance(order, Order):
-        raise BrokerEvidenceError('Broker returned invalid order evidence')
-    return order
+    return validate_order_lookup(broker.get_order_by_id(order_id), order_id)
 
 
 @dataclass(frozen=True)
