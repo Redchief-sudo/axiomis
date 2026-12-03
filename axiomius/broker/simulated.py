@@ -1,9 +1,11 @@
 """Deterministic conformance fixture; never uses a network or synthetic market quotes."""
+from dataclasses import replace
 from decimal import Decimal
 from datetime import datetime, timezone
-from broker.port import (Account, Activity, BrokerFillError, BrokerUnavailable, MarketClock,
-                         Order, OrderOutcomeUnknown, OrderRejected, OrderRequest,
-                         Position, Quote)
+from broker.integrity import validate_order_lookup
+from broker.port import (Account, Activity, BrokerEvidenceError, BrokerFillError, BrokerNotFound,
+                         BrokerUnavailable, MarketClock, Order, OrderOutcomeUnknown, OrderRejected,
+                         OrderRequest, Position, Quote)
 
 
 class SimulatedBroker:
@@ -44,7 +46,6 @@ class SimulatedBroker:
 
     def get_clock(self):
         self._online()
-        from dataclasses import replace
         return replace(self.clock, timestamp=datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"))
 
     def get_latest_quote(self, symbol):
@@ -72,6 +73,17 @@ class SimulatedBroker:
     def get_order_by_client_order_id(self, client_order_id):
         self._online()
         return self.orders.get(client_order_id)
+
+    def get_order_by_id(self, order_id: str) -> Order:
+        self._online()
+        if not isinstance(order_id, str) or not order_id or order_id != order_id.strip():
+            raise ValueError('order_id must be a nonempty string without surrounding whitespace')
+        matches = [order for order in self.orders.values() if order.order_id == order_id]
+        if not matches:
+            raise BrokerNotFound('Order not visible in simulated broker')
+        if len(matches) != 1:
+            raise BrokerEvidenceError('Duplicate simulated broker order ID')
+        return validate_order_lookup(matches[0], order_id)
 
     def get_activities(self, *, order_id=None):
         self._online()
@@ -111,9 +123,8 @@ class SimulatedBroker:
         self.cash -= sign * qty * price
         total = order.filled_quantity + qty
         average = ((order.filled_avg_price or Decimal('0')) * order.filled_quantity + price * qty) / total
-        updated = Order(order.order_id, order.client_order_id, order.symbol, order.side, order.quantity,
-                        total, 'filled' if total == order.quantity else 'partially_filled', average,
-                        order.replaced_by_order_id, order.order_type, order.time_in_force)
+        updated = replace(order, filled_quantity=total, filled_avg_price=average,
+                          status='filled' if total == order.quantity else 'partially_filled')
         self.orders[client_order_id] = updated
         self.activities.append(Activity('SIM-ACT-' + str(len(self.activities) + 1), order.order_id,
                                         order.symbol, order.side, qty, price, timestamp))
@@ -123,8 +134,6 @@ class SimulatedBroker:
         self._online()
         for client_id, order in self.orders.items():
             if order.order_id == order_id and order.status not in ('filled', 'canceled'):
-                self.orders[client_id] = Order(order.order_id, client_id, order.symbol, order.side,
-                                               order.quantity, order.filled_quantity, 'canceled', order.filled_avg_price,
-                                               order.replaced_by_order_id, order.order_type, order.time_in_force)
+                self.orders[client_id] = replace(order, status='canceled')
                 return
         raise OrderRejected('Order not cancelable')

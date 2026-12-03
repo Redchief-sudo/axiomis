@@ -2,7 +2,72 @@
 from dataclasses import dataclass
 from decimal import Decimal
 
-from broker.port import Activity, BrokerError, BrokerPort, Order, OrderOutcomeUnknown
+from broker.port import (Account, Activity, BrokerError, BrokerEvidenceError, BrokerNotFound,
+                         BrokerPort, BrokerUnavailable, Order, OrderOutcomeUnknown)
+
+
+_UNFILLED_ORDER_STATES = frozenset({
+    'new', 'accepted', 'pending_new', 'accepted_for_bidding', 'held', 'rejected',
+})
+_ORDER_STATES = _UNFILLED_ORDER_STATES | {
+    'partially_filled', 'filled', 'canceled', 'expired', 'replaced', 'pending_cancel',
+    'pending_replace', 'done_for_day', 'stopped', 'suspended', 'calculated',
+}
+
+
+def _nonempty_text(value: object) -> bool:
+    return isinstance(value, str) and bool(value) and value == value.strip()
+
+
+def validate_order_lookup(order: Order, order_id: str) -> Order:
+    """Check a direct lookup's identity and internally coherent observation."""
+    if not isinstance(order, Order) or order.order_id != order_id:
+        raise BrokerEvidenceError('Broker returned a different order ID')
+    if (not all(_nonempty_text(value) for value in (order.client_order_id, order.symbol,
+                                                     order.order_type, order.time_in_force))
+            or order.side not in ('buy', 'sell')):
+        raise BrokerEvidenceError('Invalid broker order identity or terms')
+    if not isinstance(order.status, str) or order.status not in _ORDER_STATES:
+        raise BrokerEvidenceError('Unsupported broker order status')
+    if (not isinstance(order.quantity, Decimal) or not order.quantity.is_finite()
+            or not isinstance(order.filled_quantity, Decimal) or not order.filled_quantity.is_finite()
+            or order.quantity <= 0 or not 0 <= order.filled_quantity <= order.quantity):
+        raise BrokerEvidenceError('Invalid broker order quantities')
+    filled = order.filled_quantity
+    if ((order.status in _UNFILLED_ORDER_STATES and filled)
+            or (order.status == 'filled' and filled != order.quantity)
+            or (order.status == 'partially_filled' and not 0 < filled < order.quantity)):
+        raise BrokerEvidenceError('Broker order status contradicts filled quantity')
+    price = order.filled_avg_price
+    if (bool(filled) != (price is not None)
+            or price is not None and (not isinstance(price, Decimal) or not price.is_finite() or price <= 0)):
+        raise BrokerEvidenceError('Invalid or missing broker average fill price')
+    successor, predecessor = order.replaced_by_order_id, order.replaces_order_id
+    for link in (successor, predecessor):
+        if link is not None and (not _nonempty_text(link) or link == order_id):
+            raise BrokerEvidenceError('Invalid broker replacement link')
+    if successor is not None and successor == predecessor:
+        raise BrokerEvidenceError('Broker replacement links identify the same order')
+    if (successor is not None) != (order.status == 'replaced'):
+        raise BrokerEvidenceError('Broker replacement status and successor link disagree')
+    return order
+
+
+def inspect_order_by_id(broker: BrokerPort, order_id: str, *, expected_account_id: str) -> Order:
+    """Perform an account-checked, read-only lookup with no journal side effects."""
+    if not _nonempty_text(order_id) or not _nonempty_text(expected_account_id):
+        raise ValueError('Order ID and expected account ID are required')
+    try:
+        account = broker.get_account()
+    except BrokerNotFound:
+        raise BrokerUnavailable('Expected broker account could not be verified') from None
+    if (not isinstance(account, Account) or account.account_id != expected_account_id
+            or account.status != 'ACTIVE' or account.currency != 'USD'):
+        raise BrokerEvidenceError('Broker account does not match the expected active USD account')
+    order = broker.get_order_by_id(order_id)
+    if not isinstance(order, Order):
+        raise BrokerEvidenceError('Broker returned invalid order evidence')
+    return order
 
 
 @dataclass(frozen=True)

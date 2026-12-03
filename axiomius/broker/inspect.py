@@ -4,18 +4,46 @@ import json
 from decimal import Decimal, InvalidOperation
 
 from broker.alpaca_paper import AlpacaPaperReadOnly
-from broker.port import BrokerError
-from broker.integrity import reconcile_snapshot, recover_by_client_order_id
+from broker.port import BrokerError, BrokerNotFound
+from broker.integrity import inspect_order_by_id, reconcile_snapshot, recover_by_client_order_id
 
 
 def main():
     parser = argparse.ArgumentParser(description='Axiomis Rev.3 ALPACA PAPER READ-ONLY inspection')
     parser.add_argument('--symbol', help='Optional US equity quote symbol (IEX by default)')
-    parser.add_argument('--client-order-id', help='Read-only order recovery lookup')
+    order_lookup = parser.add_mutually_exclusive_group()
+    order_lookup.add_argument('--client-order-id', help='Read-only order recovery lookup')
+    order_lookup.add_argument('--order-id', help='Direct read-only lookup by broker order UUID')
+    parser.add_argument('--expected-account-id', help='Expected active USD account for --order-id')
     parser.add_argument('--expected-positions-json', help='Optional independent JSON symbol-to-quantity snapshot')
     args = parser.parse_args()
+    if args.order_id is not None:
+        if args.expected_account_id is None:
+            parser.error('--order-id requires --expected-account-id')
+        if args.symbol is not None or args.expected_positions_json is not None:
+            parser.error('--order-id cannot be combined with quote or position inspection')
+    elif args.expected_account_id is not None:
+        parser.error('--expected-account-id requires --order-id')
     try:
         broker = AlpacaPaperReadOnly.from_environment()
+        if args.order_id is not None:
+            try:
+                order = inspect_order_by_id(broker, args.order_id, expected_account_id=args.expected_account_id)
+            except BrokerNotFound:
+                parser.exit(2, 'Broker inspection refused: order not visible. Outcome remains unknown.\n')
+            result = {
+                'mode': 'ALPACA_PAPER_READ_ONLY',
+                'order': {'order_id': order.order_id, 'client_order_id': order.client_order_id,
+                          'symbol': order.symbol, 'side': order.side, 'status': order.status,
+                          'quantity': str(order.quantity), 'filled_quantity': str(order.filled_quantity),
+                          'replaces_order_id': order.replaces_order_id,
+                          'replaced_by_order_id': order.replaced_by_order_id},
+                'finality': 'UNVERIFIED',
+                'dispatch_authorized': False,
+                'release_authorized': False,
+            }
+            print(json.dumps(result, indent=2))
+            return
         account = broker.get_account()
         positions = broker.get_positions()
         clock = broker.get_clock()

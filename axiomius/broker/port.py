@@ -21,7 +21,11 @@ class BrokerFillError(BrokerError):
 
 
 class BrokerNotFound(BrokerError):
-    """Broker confirmed resource missing, not proof a prior order was never accepted."""
+    """The requested resource is not visible in this broker response."""
+
+
+class BrokerEvidenceError(BrokerError):
+    """The broker returned malformed, contradictory, or unsupported evidence."""
 
 
 class OrderOutcomeUnknown(BrokerError):
@@ -105,6 +109,7 @@ class Order:
     replaced_by_order_id: str | None = None
     order_type: str | None = None
     time_in_force: str | None = None
+    replaces_order_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -131,6 +136,13 @@ class BrokerPort(Protocol):
     def get_order_history_since(self, start: str) -> tuple[Order, ...]: ...
     def get_order_history_window(self, start: str, end: str) -> tuple[Order, ...]: ...
     def get_order_by_client_order_id(self, client_order_id: str) -> Order | None: ...
+    def get_order_by_id(self, order_id: str) -> Order:
+        """Read a visible order by venue ID in the authenticated account.
+
+        BrokerNotFound means visibility is unresolved. Neither this error nor
+        a returned status establishes submission, fill, or reservation finality.
+        """
+        ...
     def get_activities(self, *, order_id: str | None = None) -> tuple[Activity, ...]: ...
     def submit_order(self, request: OrderRequest) -> Order: ...
     def cancel_order(self, order_id: str) -> None: ...

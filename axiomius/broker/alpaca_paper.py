@@ -6,9 +6,12 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from decimal import Decimal, InvalidOperation
+from uuid import UUID
 
-from broker.port import (Account, Activity, BrokerAuthenticationError, BrokerError, BrokerNotFound,
-                         BrokerUnavailable, MarketClock, Order, Position, Quote, TradingDisabled)
+from broker.integrity import validate_order_lookup
+from broker.port import (Account, Activity, BrokerAuthenticationError, BrokerError, BrokerEvidenceError,
+                         BrokerNotFound, BrokerUnavailable, MarketClock, Order, Position, Quote,
+                         TradingDisabled)
 
 PAPER = 'https://paper-api.alpaca.markets'
 DATA = 'https://data.alpaca.markets'
@@ -22,6 +25,38 @@ def _decimal(value, name):
     if not result.is_finite():
         raise BrokerUnavailable(f'Non-finite broker {name}')
     return result
+
+
+def _order_id(value: str) -> str:
+    if not isinstance(value, str):
+        raise ValueError('Alpaca order ID must be a hyphenated UUID')
+    try:
+        canonical = str(UUID(value))
+    except ValueError:
+        raise ValueError('Alpaca order ID must be a hyphenated UUID') from None
+    if value.lower() != canonical:
+        raise ValueError('Alpaca order ID must be a hyphenated UUID')
+    return canonical
+
+
+def _lookup_decimal(value, name):
+    if type(value) not in (str, int, Decimal):
+        raise BrokerEvidenceError(f'Invalid broker {name}')
+    try:
+        return _decimal(value, name)
+    except BrokerUnavailable:
+        raise BrokerEvidenceError(f'Invalid broker {name}') from None
+
+
+def _unique_json_object(pairs):
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise BrokerEvidenceError('Duplicate field in broker JSON response')
+    return result
+
+
+def _invalid_json_number(_):
+    raise BrokerEvidenceError('Nonfinite numeric literal in broker JSON response')
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -62,13 +97,16 @@ class AlpacaPaperReadOnly:
                 payload = response.read(4_000_001)
                 if len(payload) > 4_000_000:
                     raise BrokerUnavailable('Broker response too large')
-                return json.loads(payload, parse_float=Decimal)
+                return json.loads(payload, parse_float=Decimal, object_pairs_hook=_unique_json_object,
+                                  parse_constant=_invalid_json_number)
         except urllib.error.HTTPError as exc:
             if exc.code in (401, 403):
                 raise BrokerAuthenticationError(f'Broker HTTP {exc.code}: authentication or permission denied') from None
             if exc.code == 404:
                 raise BrokerNotFound('Broker HTTP 404: resource not found') from None
             raise BrokerUnavailable(f'Broker HTTP {exc.code}') from None
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            raise BrokerEvidenceError('Malformed broker JSON response') from None
         except (urllib.error.URLError, TimeoutError, ValueError, OSError) as exc:
             raise BrokerUnavailable('Broker transport or JSON failure') from exc
 
@@ -86,7 +124,10 @@ class AlpacaPaperReadOnly:
     def get_account(self):
         x = self._get(PAPER, '/v2/account')
         try:
-            return Account(str(x['id']), str(x['currency']), _decimal(x['cash'], 'cash'),
+            account_id = x['id']
+            if not isinstance(account_id, str) or not account_id or account_id != account_id.strip():
+                raise BrokerEvidenceError('Invalid broker account identity')
+            return Account(account_id, str(x['currency']), _decimal(x['cash'], 'cash'),
                            _decimal(x['equity'], 'equity'), _decimal(x['buying_power'], 'buying_power'), str(x['status']))
         except (KeyError, TypeError) as exc:
             raise BrokerUnavailable('Invalid broker account response') from exc
@@ -219,6 +260,44 @@ class AlpacaPaperReadOnly:
                                          {'client_order_id': client_order_id}))
         except BrokerNotFound:
             return None
+
+    def get_order_by_id(self, order_id: str) -> Order:
+        """Inspect a single US equity share order through Alpaca's paper GET."""
+        requested = _order_id(order_id)
+        x = self._get(PAPER, f'/v2/orders/{requested}', {'nested': 'false'})
+        if not isinstance(x, dict):
+            raise BrokerEvidenceError('Invalid broker order response')
+        if (x.get('asset_class') != 'us_equity' or x.get('order_class') not in ('', 'simple')
+                or x.get('legs') not in (None, []) or x.get('notional') is not None
+                or x.get('group_id') is not None or x.get('group_role') is not None):
+            raise BrokerEvidenceError('Unsupported broker order shape')
+
+        order_type = x.get('order_type', x.get('type'))
+        if (order_type not in ('market', 'limit', 'stop', 'stop_limit', 'trailing_stop')
+                or x.get('type') not in (None, order_type)
+                or x.get('time_in_force') not in ('day', 'gtc', 'ioc', 'fok', 'opg', 'cls')):
+            raise BrokerEvidenceError('Unsupported or contradictory broker order terms')
+        try:
+            price = x['filled_avg_price']
+            successor = x.get('replaced_by')
+            predecessor = x.get('replaces')
+            order = Order(
+                order_id=_order_id(x['id']),
+                client_order_id=x['client_order_id'],
+                symbol=x['symbol'],
+                side=x['side'],
+                quantity=_lookup_decimal(x['qty'], 'order quantity'),
+                filled_quantity=_lookup_decimal(x['filled_qty'], 'filled quantity'),
+                status=x['status'],
+                filled_avg_price=None if price is None else _lookup_decimal(price, 'average fill price'),
+                replaced_by_order_id=None if successor is None else _order_id(successor),
+                order_type=order_type,
+                time_in_force=x['time_in_force'],
+                replaces_order_id=None if predecessor is None else _order_id(predecessor),
+            )
+        except (KeyError, ValueError):
+            raise BrokerEvidenceError('Malformed broker order identity or fields') from None
+        return validate_order_lookup(order, requested)
 
     def get_orders(self):
         # Includes closed orders as well as open (bounded recent history only).

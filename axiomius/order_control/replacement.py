@@ -55,9 +55,8 @@ def assess_replacement_chain(journal: IntentJournal, broker: BrokerPort,
     """Verify a visible linked chain and activity sums; never certify finality.
 
     Requires all chain links in two complete broker-visible history passes.
-    Since the broker contract lacks order-ID lookup, this is expensive and may
-    fail closed when broker history is truncated; it MUST NOT be used to release
-    reservations or to conclude that an unknown order was never submitted.
+    This check fails closed when required links are missing from the history.
+    It cannot release reservations or establish that an order was never submitted.
     """
     prior = journal.get(predecessor_client_id)
     if prior is None or prior.status != 'REPLACED_REVIEW_REQUIRED':
