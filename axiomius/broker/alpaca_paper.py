@@ -240,13 +240,19 @@ class AlpacaPaperReadOnly:
     def _order(x):
         try:
             price = x.get('filled_avg_price')
+            successor = x.get('replaced_by')
+            predecessor = x.get('replaces')
+            for link in (successor, predecessor):
+                if link is not None and (not isinstance(link, str) or not link or link != link.strip()):
+                    raise BrokerEvidenceError('Invalid broker history replacement link')
             return Order(str(x['id']), str(x['client_order_id']), str(x['symbol']),
                          str(x['side']), _decimal(x['qty'], 'order qty'),
                          _decimal(x['filled_qty'], 'filled qty'), str(x['status']),
                          _decimal(price, 'fill price') if price is not None else None,
-                         str(x['replaced_by']) if x.get('replaced_by') else None,
+                         successor,
                          str(x['type']) if x.get('type') is not None else None,
-                         str(x['time_in_force']) if x.get('time_in_force') is not None else None)
+                         str(x['time_in_force']) if x.get('time_in_force') is not None else None,
+                         predecessor)
         except (KeyError, TypeError) as exc:
             raise BrokerUnavailable('Invalid broker order') from exc
 

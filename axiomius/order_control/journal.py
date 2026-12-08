@@ -23,7 +23,7 @@ from decimal import Decimal, DecimalException, Inexact, localcontext
 from pathlib import Path
 
 from broker.market_data import stock_symbol
-from broker.integrity import reconcile_order_fills
+from broker.integrity import order_id_key, reconcile_order_fills
 from broker.port import BrokerError, BrokerPort, Order, OrderOutcomeUnknown, OrderRequest
 
 
@@ -66,6 +66,27 @@ class IntentRecord:
 class ObservedFill:
     broker_order_id: str
     quantity: Decimal | None
+
+
+@dataclass(frozen=True)
+class ObservationEvidence:
+    fills: dict[str, ObservedFill]
+    replacement_predecessors: dict[str, str]
+
+
+def _bind_replacement_predecessor(recorded: dict[str, str], broker_id: str,
+                                  predecessor: object, successor: str | None) -> None:
+    order_key = order_id_key(broker_id)
+    if predecessor is not None:
+        if (not isinstance(predecessor, str) or not predecessor or predecessor != predecessor.strip()
+                or order_id_key(predecessor) == order_key
+                or successor is not None and order_id_key(predecessor) == order_id_key(successor)):
+            raise IntentIntegrityError('Invalid replacement predecessor identity')
+        predecessor = order_id_key(predecessor)
+    if order_key in recorded and recorded[order_key] != predecessor:
+        raise IntentIntegrityError('Recorded replacement predecessor changed or disappeared')
+    if predecessor is not None:
+        recorded[order_key] = predecessor
 
 
 def _canonical_decimal(value: Decimal) -> str:
@@ -367,7 +388,7 @@ class IntentJournal:
         """Generate a collision-resistant, journal-scoped ID; no broker side effects."""
         return 'ax' + self.journal_id + '-' + secrets.token_hex(8)
 
-    def _verify_events(self) -> dict[str, ObservedFill]:
+    def _verify_events(self) -> ObservationEvidence:
         """Validate chained events, reconstruct intent rows, and recover fill evidence.
 
         This detects accidental corruption or uncoordinated database edits, but
@@ -378,6 +399,7 @@ class IntentJournal:
         materialized = {}
         fill_history = {}
         recorded_fills: dict[str, ObservedFill] = {}
+        recorded_predecessors: dict[str, str] = {}
         has_quantity_observations = False
         last_checkpoint = None
         for rev, client_id, action, detail, predecessor, value in self._db.execute(
@@ -459,8 +481,13 @@ class IntentJournal:
                             raise ValueError('Unexpected evidence fields')
                         has_quantities = 'fills' in evidence
                         fill_field = 'fills' if has_quantities else 'fill_ids'
-                        if set(evidence) != {'order_id', 'status', 'filled_quantity', fill_field,
-                                             'replaced_by_order_id'}:
+                        fields = {'order_id', 'status', 'filled_quantity', fill_field,
+                                  'replaced_by_order_id'}
+                        if has_quantities and 'replaces_order_id' in evidence:
+                            fields.add('replaces_order_id')
+                            if evidence['replaces_order_id'] is None:
+                                raise ValueError('Missing observed replacement predecessor')
+                        if set(evidence) != fields:
                             raise ValueError('Unexpected evidence fields')
                         if has_quantities:
                             has_quantity_observations = True
@@ -477,6 +504,10 @@ class IntentJournal:
                             prior_filled=Decimal(row[7]), quantity=Decimal(row[2]),
                             broker_id=broker_id, broker_status=broker_status,
                             filled=filled_quantity, replacement_id=replacement_id)
+                        # Earlier events have no reverse-link evidence. Only a
+                        # positive observation can establish a durable binding.
+                        _bind_replacement_predecessor(recorded_predecessors, broker_id,
+                                                      evidence.get('replaces_order_id'), replacement_id)
                         filled = _canonical_decimal(filled_quantity)
                         quantities = _read_observed_fills(evidence, filled_quantity)
                         fill_ids = set(quantities)
@@ -503,7 +534,7 @@ class IntentJournal:
             expected=materialized.get(client_id)
             if expected is None or [symbol,side,qty,order_type,tif,status,broker_id,filled,rev,replacement_id]!=expected:
                 raise IntentIntegrityError('Journal materialized state differs from event history')
-        return recorded_fills
+        return ObservationEvidence(recorded_fills, recorded_predecessors)
 
     def _event(self, client_id: str | None, action: str, detail: str) -> int:
         row = self._db.execute('SELECT revision,event_hash FROM events ORDER BY revision DESC LIMIT 1').fetchone()
@@ -534,6 +565,10 @@ class IntentJournal:
 
     def observed_fills(self) -> dict[str, ObservedFill]:
         """Return verified fill ownership and quantities, with None for legacy quantities."""
+        return self.observation_evidence().fills
+
+    def observation_evidence(self) -> ObservationEvidence:
+        """Return verified fill and replacement predecessor bindings."""
         return self._verify_events()
 
     def journal_events(self) -> tuple[tuple[int, str, str], ...]:
@@ -738,15 +773,21 @@ class IntentJournal:
         if old.status == 'REPLACED_REVIEW_REQUIRED' and old.replaced_by_order_id != order.replaced_by_order_id:
             raise IntentIntegrityError('Replacement identity changed')
         filled_quantity = _canonical_decimal(order.filled_quantity)
-        detail = json.dumps({'order_id':order.order_id,'status':order.status,'filled_quantity':filled_quantity,
-                             'fills':[(fill_id, _canonical_decimal(qty)) for fill_id, qty in sorted(quantities.items())],
-                             'replaced_by_order_id':order.replaced_by_order_id}, sort_keys=True, separators=(',', ':'))
+        observation = {'order_id': order.order_id, 'status': order.status, 'filled_quantity': filled_quantity,
+                       'fills': [(fill_id, _canonical_decimal(qty)) for fill_id, qty in sorted(quantities.items())],
+                       'replaced_by_order_id': order.replaced_by_order_id}
+        if order.replaces_order_id is not None:
+            observation['replaces_order_id'] = order.replaces_order_id
+        detail = json.dumps(observation, sort_keys=True, separators=(',', ':'))
         self._db.execute('BEGIN IMMEDIATE')
         try:
             fresh = self._row(client_id)
             if fresh != old:
                 raise IntentIntegrityError('Intent changed during broker observation')
-            recorded_fills = self._verify_events()
+            evidence = self._verify_events()
+            _bind_replacement_predecessor(evidence.replacement_predecessors, order.order_id,
+                                          order.replaces_order_id, order.replaced_by_order_id)
+            recorded_fills = evidence.fills
             if any(fill.broker_order_id == order.order_id and fill_id not in quantities
                    for fill_id, fill in recorded_fills.items()):
                 raise IntentIntegrityError('Previously observed fill IDs disappeared')

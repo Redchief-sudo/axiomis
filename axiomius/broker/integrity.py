@@ -33,6 +33,12 @@ def _same_order_id(left: str, right: str) -> bool:
         return False
 
 
+def order_id_key(value: str) -> str:
+    """Normalize case aliases of hyphenated UUIDs, leaving opaque IDs intact."""
+    normalized = value.lower()
+    return normalized if _same_order_id(value, normalized) else value
+
+
 def validate_order_lookup(order: Order, order_id: str) -> Order:
     """Check a direct lookup's identity and internally coherent observation."""
     if not isinstance(order, Order):

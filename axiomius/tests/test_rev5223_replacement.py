@@ -9,8 +9,10 @@ from contextlib import closing
 from dataclasses import replace
 from decimal import Decimal
 from pathlib import Path
+from unittest.mock import patch
 
-from broker.port import Activity, Order, OrderRequest, Quote
+from broker.alpaca_paper import AlpacaPaperReadOnly
+from broker.port import Activity, BrokerNotFound, Order, OrderRequest, Quote
 from broker.simulated import SimulatedBroker
 from order_control.journal import IntentIntegrityError, IntentJournal, _digest
 from order_control.replacement import assess_replacement_chain
@@ -33,7 +35,7 @@ class ReplacementChainTests(unittest.TestCase):
         predecessor = self.broker.submit_order(req)
         self.broker.orders[req.client_order_id] = replace(
             predecessor, status='replaced', replaced_by_order_id='SIM-SECOND',
-            filled_quantity=Decimal(filled))
+            filled_quantity=Decimal(filled), filled_avg_price=Decimal('100') if Decimal(filled) else None)
         if predecessor_fills is None:
             predecessor_fills = (('FILL-x', filled),) if Decimal(filled) else ()
         self.broker.activities.extend(self.activity(fill_id, predecessor.order_id, qty)
@@ -46,9 +48,10 @@ class ReplacementChainTests(unittest.TestCase):
                         '2026-01-05T15:01:00Z')
 
     def add_successor(self, *, qty='50', status='new', filled='0', replaced_by=None,
-                      order_id='SIM-SECOND', client_id='successor'):
+                      order_id='SIM-SECOND', client_id='successor', replaces='SIM-1'):
         self.broker.orders[client_id] = Order(order_id, client_id, 'SPY', 'buy',
-            Decimal(qty), Decimal(filled), status, None, replaced_by, 'market', 'day')
+            Decimal(qty), Decimal(filled), status, Decimal('100') if Decimal(filled) else None,
+            replaced_by, 'market', 'day', replaces)
 
     def prepare_local_successor(self, fill_id):
         del self.broker.orders['successor']
@@ -81,6 +84,7 @@ class ReplacementChainTests(unittest.TestCase):
     @staticmethod
     def legacy_observation(evidence):
         evidence['fill_ids'] = [fill_id for fill_id, _ in evidence.pop('fills')]
+        evidence.pop('replaces_order_id', None)
 
     def test_larger_successor_does_not_release_or_reduce_reservation(self):
         self.prepare_chain()
@@ -95,7 +99,7 @@ class ReplacementChainTests(unittest.TestCase):
     def test_predecessor_and_successor_fills_count_once(self):
         self.prepare_chain()
         predecessor = self.broker.orders[self.req.client_order_id]
-        self.broker.orders[self.req.client_order_id] = replace(predecessor, filled_quantity=Decimal('2'))
+        self.broker.orders[self.req.client_order_id] = replace(predecessor, filled_quantity=Decimal('2'), filled_avg_price=Decimal('100'))
         # Original observed record had zero fills; new history can advance.
         self.broker.activities.append(Activity('P-1', 'SIM-1', 'SPY', 'buy', Decimal('2'), Decimal('100'), '2026-01-05T15:01:00Z'))
         self.add_successor(qty='3', status='filled', filled='3')
@@ -113,6 +117,66 @@ class ReplacementChainTests(unittest.TestCase):
         with self.assertRaisesRegex(IntentIntegrityError, 'not visible'):
             self.assess()
 
+    def test_history_parser_preserves_both_links(self):
+        payload = {'id': 'SIM-SECOND', 'client_order_id': 'successor',
+                   'symbol': 'SPY', 'side': 'buy', 'qty': '5', 'filled_qty': '0',
+                   'status': 'replaced', 'type': 'market', 'time_in_force': 'day',
+                   'replaces': 'SIM-1', 'replaced_by': 'SIM-THIRD'}
+        def transport(url):
+            return [] if 'before_order_id=' in url else [payload]
+
+        broker = AlpacaPaperReadOnly('fixture-key', 'fixture-secret', transport=transport)
+        order, = broker.get_order_history_complete()
+        self.assertEqual((order.replaces_order_id, order.replaced_by_order_id),
+                         ('SIM-1', 'SIM-THIRD'))
+
+    def test_incomplete_or_conflicting_reverse_link_refused_after_restart(self):
+        self.prepare_chain()
+        client_id = self.req.client_order_id
+        original = self.broker.orders['successor']
+        events = self.j.events(client_id)
+        self.j.close()
+        with IntentJournal(self.path, venue='simulated', account_id='SIM-ACCOUNT') as reopened:
+            for backlink in (None, 'SIM-UNRELATED'):
+                with self.subTest(backlink=backlink):
+                    self.broker.orders['successor'] = replace(original, replaces_order_id=backlink)
+                    with self.assertRaises(IntentIntegrityError):
+                        assess_replacement_chain(reopened, self.broker, client_id)
+                    self.assertEqual(reopened.events(client_id), events)
+
+    def test_direct_lookup_missing_or_conflicting_preserves_unresolved_state(self):
+        self.prepare_chain()
+        events = self.j.events(self.req.client_order_id)
+        lookup = self.broker.get_order_by_id
+
+        def lookup_with_conflict(order_id):
+            order = lookup(order_id)
+            if order_id == 'SIM-SECOND':
+                return replace(order, replaces_order_id='SIM-UNRELATED')
+            return order
+
+        for evidence in ({'side_effect': BrokerNotFound('not visible')},
+                         {'side_effect': lookup_with_conflict}):
+            with self.subTest(evidence=evidence), patch.object(self.broker, 'get_order_by_id', **evidence):
+                with self.assertRaises(IntentIntegrityError):
+                    self.assess()
+        self.assertEqual(self.j.events(self.req.client_order_id), events)
+
+    def test_recorded_reverse_link_cannot_change_or_disappear_after_restart(self):
+        self.prepare_chain()
+        client_id = self.prepare_local_successor('FILL-linked')
+        self.j.reconcile_observed(self.broker, client_id)
+        events = self.j.events(client_id)
+        original = self.broker.orders[client_id]
+        self.j.close()
+        with IntentJournal(self.path, venue='simulated', account_id='SIM-ACCOUNT') as reopened:
+            for backlink in (None, 'SIM-UNRELATED'):
+                with self.subTest(backlink=backlink):
+                    self.broker.orders[client_id] = replace(original, replaces_order_id=backlink)
+                    with self.assertRaises(IntentIntegrityError):
+                        reopened.reconcile_observed(self.broker, client_id)
+                    self.assertEqual(reopened.events(client_id), events)
+
     def test_wrong_symbol_and_side_refused(self):
         self.prepare_chain()
         original = self.broker.orders['successor']
@@ -127,8 +191,9 @@ class ReplacementChainTests(unittest.TestCase):
         self.prepare_chain()
         self.broker.activities.append(Activity('duplicate', 'SIM-1', 'SPY', 'buy', Decimal('1'), Decimal('100'), '2026-01-05T15:01:00Z'))
         self.broker.activities.append(Activity('duplicate', 'SIM-SECOND', 'SPY', 'buy', Decimal('1'), Decimal('100'), '2026-01-05T15:02:00Z'))
-        self.broker.orders[self.req.client_order_id] = replace(self.broker.orders[self.req.client_order_id], filled_quantity=Decimal('1'))
-        self.broker.orders['successor'] = replace(self.broker.orders['successor'], status='partially_filled', filled_quantity=Decimal('1'))
+        self.broker.orders[self.req.client_order_id] = replace(
+            self.broker.orders[self.req.client_order_id], filled_quantity=Decimal('1'), filled_avg_price=Decimal('100'))
+        self.add_successor(status='partially_filled', filled='1')
         with self.assertRaisesRegex(IntentIntegrityError, 'duplicated'):
             self.assess()
 
@@ -157,9 +222,49 @@ class ReplacementChainTests(unittest.TestCase):
 
     def test_cycle_refuses(self):
         self.prepare_chain()
-        self.add_successor(status='replaced', replaced_by='SIM-1')
+        self.broker.orders[self.req.client_order_id] = replace(
+            self.broker.orders[self.req.client_order_id], replaces_order_id='SIM-THIRD')
+        self.add_successor(status='replaced', replaced_by='SIM-THIRD')
+        self.add_successor(order_id='SIM-THIRD', client_id='third', replaces='SIM-SECOND',
+                           status='replaced', replaced_by='SIM-1')
         with self.assertRaisesRegex(IntentIntegrityError, 'cycle'):
             self.assess()
+
+    def test_newly_visible_tail_requires_reciprocal_chain_and_remains_read_only(self):
+        self.prepare_chain()
+        self.add_successor(status='replaced', replaced_by='SIM-THIRD')
+        events = self.j.events(self.req.client_order_id)
+        with self.assertRaisesRegex(IntentIntegrityError, 'not visible'):
+            self.assess()
+        self.add_successor(order_id='SIM-THIRD', client_id='third', replaces='SIM-SECOND',
+                           status='canceled')
+        report = self.assess()
+        self.assertEqual(report.order_ids, ('SIM-1', 'SIM-SECOND', 'SIM-THIRD'))
+        self.assertTrue(report.chain_terminal)
+        self.assertFalse(report.release_authorized)
+        self.assertFalse(report.dispatch_authorized)
+        self.assertEqual(self.j.events(self.req.client_order_id), events)
+
+    def test_duplicate_forward_or_reverse_claim_to_a_chain_order_refused(self):
+        self.prepare_chain()
+        for changes in ({'status': 'replaced', 'replaced_by': 'SIM-SECOND', 'replaces': None},
+                        {'replaces': 'SIM-1'}):
+            with self.subTest(changes=changes):
+                self.add_successor(order_id='SIM-EXTRA', client_id='extra', **changes)
+                with self.assertRaisesRegex(IntentIntegrityError, 'duplicated'):
+                    self.assess()
+
+    def test_reopen_rejects_backlink_regression_even_with_a_valid_event_hash(self):
+        self.prepare_chain()
+        client_id = self.prepare_local_successor('FILL-linked')
+        self.j.reconcile_observed(self.broker, client_id)
+        original = self.broker.orders[client_id]
+        self.broker.orders[client_id] = replace(original, filled_quantity=Decimal('0.4'))
+        self.broker.activities.append(self.activity('FILL-later', 'SIM-SECOND', '0.2'))
+        self.j.reconcile_observed(self.broker, client_id)
+        self.rewrite_last_observation(lambda evidence: evidence.pop('replaces_order_id'))
+        with self.assertRaisesRegex(IntentIntegrityError, 'predecessor changed or disappeared'):
+            IntentJournal(self.path, venue='simulated', account_id='SIM-ACCOUNT')
 
     def test_restart_preserves_unresolved_status(self):
         self.prepare_chain()
