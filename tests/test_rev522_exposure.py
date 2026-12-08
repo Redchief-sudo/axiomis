@@ -7,7 +7,7 @@ import sys
 import tempfile
 import unittest
 from dataclasses import replace
-from decimal import Decimal
+from decimal import Decimal, Inexact, localcontext
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -83,6 +83,97 @@ class ExposureTests(unittest.TestCase):
             self.prepare(j, '0.2')
             report = assess_exposure(j, self.broker)
             self.assertEqual(report.journal_potential_buy_shares, (('SPY', Decimal('0.323456789')),))
+
+    def test_exact_remaining_shares_and_aggregation_after_restart_in_small_context(self):
+        with self.journal() as j:
+            req = self.prepare(j, '1234567890.200000001')
+            self.broker.submit_order(req)
+            self.broker.fill(req.client_order_id, Decimal('0.1'), Decimal('100'))
+            j.reconcile_observed(self.broker, req.client_order_id)
+            unknown = self.prepare(j, '0.000000001')
+            j.mark_external_outcome_unknown(unknown.client_order_id, evidence_reference='fixture-timeout')
+            self.prepare(j, '2', side='sell')
+            self.prepare(j, '0.000000001', side='sell')
+            expected = ((('SPY', Decimal('1234567890.100000002')),), (('SPY', Decimal('2.000000001')),))
+            report = assess_exposure(j, self.broker)
+            self.assertEqual((report.journal_potential_buy_shares, report.journal_potential_sell_shares), expected)
+
+        with localcontext() as caller:
+            caller.prec = 5
+            caller.Emax = 2
+            caller.Emin = -2
+            caller.traps[Inexact] = True
+            caller.clear_flags()
+            with self.journal() as reopened:
+                recovered = assess_exposure(reopened, self.broker)
+            self.assertEqual(recovered, report)
+            self.assertFalse(caller.flags[Inexact])
+        self.assertEqual(recovered.uncertain_client_ids, (unknown.client_order_id,))
+        self.assertEqual(recovered.broker_positions, (('SPY', Decimal('0.1')),))
+        self.assertTrue(recovered.account_wide_open_order_coverage_unverified)
+        self.assertFalse(recovered.dispatch_authorized)
+
+    def test_default_context_preserves_fraction_at_supported_large_value_boundary(self):
+        with self.journal() as j:
+            self.prepare(j, '99999999999999999999999999999')
+            self.prepare(j, '0.000000001')
+            report = assess_exposure(j, self.broker)
+            self.assertEqual(report.journal_potential_buy_shares,
+                             (('SPY', Decimal('99999999999999999999999999999.000000001')),))
+            self.assertTrue(report.market_buy_cash_requirement_unbounded)
+
+    def test_refuses_inexact_aggregation_even_when_caller_precision_is_high(self):
+        with self.journal() as j:
+            self.prepare(j, '100000000000000000000000000000')
+            self.prepare(j, '0.000000001')
+            before = j.list_intents()
+            with localcontext() as caller:
+                caller.prec = 80
+                with self.assertRaisesRegex(IntentIntegrityError, 'cannot be represented exactly'):
+                    assess_exposure(j, self.broker)
+            self.assertEqual(j.list_intents(), before)
+
+    def test_refuses_inexact_remaining_quantity_after_restart(self):
+        with self.journal() as j:
+            req = self.prepare(j, '1000000000000000000000000000000')
+            self.broker.submit_order(req)
+            self.broker.fill(req.client_order_id, Decimal('0.000000001'), Decimal('100'))
+            j.reconcile_observed(self.broker, req.client_order_id)
+            before = j.events(req.client_order_id)
+        with self.journal() as reopened:
+            with self.assertRaisesRegex(IntentIntegrityError, 'cannot be represented exactly'):
+                assess_exposure(reopened, self.broker)
+            self.assertEqual(reopened.events(req.client_order_id), before)
+
+    def test_rounded_fill_evidence_cannot_reduce_durable_obligation(self):
+        with self.journal() as j:
+            req = self.prepare(j, '2')
+            self.broker.submit_order(req)
+            self.broker.fill(req.client_order_id, Decimal('1'), Decimal('100'))
+            self.broker.activities[0] = replace(self.broker.activities[0], quantity=Decimal('0.999999999'))
+            before = j.events(req.client_order_id)
+            with localcontext() as caller:
+                caller.prec = 8
+                with self.assertRaises(IntentIntegrityError):
+                    j.reconcile_observed(self.broker, req.client_order_id)
+            self.assertEqual(j.events(req.client_order_id), before)
+
+    def test_prepared_intent_value_preserved_under_small_context_and_after_reopen(self):
+        exact = Decimal('1234.123456789')
+        with localcontext() as caller:
+            caller.prec = 4
+            with self.journal() as journal:
+                request = self.prepare(journal, str(exact))
+                self.assertEqual(journal.get(request.client_order_id).quantity, exact)
+            with self.journal() as reopened:
+                self.assertEqual(assess_exposure(reopened, self.broker).journal_potential_buy_shares,
+                                 (('SPY', exact),))
+
+    def test_exposure_refuses_exponent_overflow(self):
+        with self.journal() as j:
+            self.prepare(j, '1e38')
+            with self.assertRaisesRegex(IntentIntegrityError, 'cannot be represented exactly'):
+                assess_exposure(j, self.broker)
 
     def test_broker_outage_blocks_exposure_report(self):
         with self.journal() as j:

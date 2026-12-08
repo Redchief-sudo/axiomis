@@ -14,7 +14,7 @@ import re
 from datetime import datetime, timezone, timedelta
 
 from dataclasses import dataclass, replace
-from decimal import Decimal
+from decimal import Decimal, DecimalException, Inexact, localcontext
 from pathlib import Path
 
 from broker.market_data import stock_symbol
@@ -60,7 +60,9 @@ class IntentRecord:
 def _canonical_decimal(value: Decimal) -> str:
     if not isinstance(value, Decimal) or not value.is_finite():
         raise ValueError('Money/quantity requires finite Decimal')
-    return format(value.normalize(), 'f')
+    # Fixed-point formatting preserves all digits without applying Decimal context.
+    text = format(value, 'f')
+    return text.rstrip('0').rstrip('.') if '.' in text else text
 
 
 def _digest(prev: str, revision: int, client_id: str, action: str, detail: str) -> str:
@@ -610,9 +612,13 @@ class IntentJournal:
         if account.account_id != self.account_id or account.status != 'ACTIVE':
             raise IntentIntegrityError('Broker account mismatch or inactive')
         try:
-            order, fills = reconcile_order_fills(broker, client_id)
+            with localcontext() as quantity_math:
+                quantity_math.traps[Inexact] = True
+                order, fills = reconcile_order_fills(broker, client_id)
         except BrokerError as exc:
             raise IntentIntegrityError('Broker outcome or fill evidence not conclusively verified') from exc
+        except DecimalException as exc:
+            raise IntentIntegrityError('Observed fill quantities cannot be reconciled exactly') from exc
         if (order.symbol != old.symbol or order.side != old.side or order.quantity != old.quantity
                 or order.order_type != old.order_type or order.time_in_force != old.time_in_force):
             raise IntentIntegrityError('Broker order terms differ from durable intent')

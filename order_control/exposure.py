@@ -8,13 +8,19 @@ lock. It separates broker inventory from potential unfilled share obligations.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from decimal import Decimal
+from decimal import (Clamped, Context, Decimal, DecimalException, Inexact,
+                     InvalidOperation, Overflow, localcontext)
 
 from broker.port import BrokerError, BrokerPort
 from order_control.journal import IntentIntegrityError, IntentJournal
 from order_control.recovery import assess_broker_continuity
 
 ZERO = Decimal('0')
+# Fixed budget for the diagnostic, including 29 integer places at the journal's
+# nine-place intent scale. Any lost nonzero digit or exponent overflow refuses
+# the report. The caller's precision, exponent range and traps cannot change it.
+_EXPOSURE_MATH = Context(prec=38, Emin=-38, Emax=37, clamp=0,
+                         traps=[Inexact, InvalidOperation, Overflow, Clamped])
 FINISHED = frozenset({'FILLED', 'BROKER_CANCELED', 'BROKER_EXPIRED', 'BROKER_REJECTED', 'WITHDRAWN'})
 UNKNOWN = frozenset({'DISPATCH_PENDING', 'OUTCOME_UNKNOWN', 'REPLACED_REVIEW_REQUIRED'})
 ACTIVE = frozenset({'PREPARED', 'BROKER_OPEN', 'PARTIALLY_FILLED', 'PENDING_CANCEL',
@@ -58,7 +64,16 @@ def assess_exposure(journal: IntentJournal, broker: BrokerPort) -> ExposureRepor
     even when the broker lookup currently says not-found. Observed partial fills
     of known orders reduce pending share commitment, while broker holdings are
     reported separately. This is not an independent attribution of all fills.
+    All report arithmetic must be exact within the diagnostic's Decimal budget.
     """
+    try:
+        with localcontext(_EXPOSURE_MATH):
+            return _assess_exposure(journal, broker)
+    except DecimalException as exc:
+        raise IntentIntegrityError('Exposure obligations cannot be represented exactly') from exc
+
+
+def _assess_exposure(journal: IntentJournal, broker: BrokerPort) -> ExposureReport:
     continuity = assess_broker_continuity(journal, broker)
     if continuity.dispatch_authorized:
         raise IntentIntegrityError('Continuity result cannot authorize dispatch')
