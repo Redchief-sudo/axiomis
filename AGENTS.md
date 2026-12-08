@@ -4,7 +4,7 @@
 **Owner:** Project maintainer  
 **Applies to:** Codex, Claude, all other coding agents, reviewers, scripts and contributors  
 **Status:** Mandatory repository-root policy (effective when installed in the actual checkout)  
-**Companion:** `AXIOMIS_ENGINEERING_MISSION_AND_ROADMAP.md`
+**Companions:** [System mission and end state](AXIOMIS_SYSTEM_MISSION_AND_END_STATE.md) and [Engineering roadmap and acceptance gates](AXIOMIS_ENGINEERING_ROADMAP_AND_ACCEPTANCE_GATES.md). Historical source: [December 1 mission and roadmap](AXIOMIS_ENGINEERING_MISSION_AND_ROADMAP.md).
 
 ## 1. Mission and authority
 
