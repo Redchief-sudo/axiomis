@@ -10,9 +10,11 @@ from dataclasses import dataclass
 from decimal import Decimal
 from datetime import datetime, timezone, timedelta
 
+from broker.integrity import order_id_key, validate_order_lookup
 from broker.market_data import broker_time
 from broker.port import BrokerError, BrokerPort, Order
-from order_control.journal import IntentIntegrityError, IntentJournal, STATUS_MAP, FINAL_STATES, _validated_observation
+from order_control.journal import (STATUS_MAP, IntentIntegrityError, IntentJournal,
+                                   _validated_observation)
 
 
 @dataclass(frozen=True)
@@ -31,18 +33,51 @@ def _index_orders(items: tuple[Order, ...]) -> dict[str, Order]:
     indexed: dict[str, Order] = {}
     ids: set[str] = set()
     for order in items:
-        if not isinstance(order, Order) or not order.client_order_id or not order.order_id:
+        if (not isinstance(order, Order)
+                or not all(isinstance(value, str) and value and value == value.strip()
+                           for value in (order.order_id, order.client_order_id))):
             raise IntentIntegrityError('Malformed broker order in continuity scan')
-        if order.order_id in ids or order.client_order_id in indexed:
+        key = order_id_key(order.order_id)
+        if key in ids or order.client_order_id in indexed:
             raise IntentIntegrityError('Duplicate broker order identity in continuity scan')
-        ids.add(order.order_id)
+        ids.add(key)
         indexed[order.client_order_id] = order
     return indexed
 
 
 def _stable_identity(order: Order) -> tuple:
-    return (order.order_id, order.client_order_id, order.symbol, order.side,
+    return (order_id_key(order.order_id), order.client_order_id, order.symbol, order.side,
             order.quantity, order.order_type, order.time_in_force)
+
+
+def _link_key(link: str | None) -> str | None:
+    if link is None:
+        return None
+    if not isinstance(link, str) or not link or link != link.strip():
+        raise IntentIntegrityError('Invalid replacement link in continuity evidence')
+    return order_id_key(link)
+
+
+def _require_predecessor(order: Order, expected: str | None) -> None:
+    predecessor = _link_key(order.replaces_order_id)
+    if predecessor is not None and predecessor in (order_id_key(order.order_id),
+                                                    _link_key(order.replaced_by_order_id)):
+        raise IntentIntegrityError('Invalid replacement predecessor in continuity evidence')
+    if expected is not None and predecessor != expected:
+        raise IntentIntegrityError('Replacement predecessor changed or disappeared')
+
+
+def _require_progress(earlier: Order, later: Order) -> None:
+    """Validate successive observations of the same owned order."""
+    successor = _link_key(earlier.replaced_by_order_id)
+    if successor is not None and successor != _link_key(later.replaced_by_order_id):
+        raise IntentIntegrityError('Replacement successor changed between broker observations')
+    _require_predecessor(later, _link_key(earlier.replaces_order_id))
+    _validated_observation(prior_status=STATUS_MAP[earlier.status],
+                           prior_order_id=order_id_key(earlier.order_id),
+                           prior_filled=earlier.filled_quantity, quantity=earlier.quantity,
+                           broker_id=order_id_key(later.order_id), broker_status=later.status,
+                           filled=later.filled_quantity, replacement_id=_link_key(later.replaced_by_order_id))
 
 
 def assess_broker_continuity(journal: IntentJournal, broker: BrokerPort, *,
@@ -93,6 +128,8 @@ def assess_broker_continuity(journal: IntentJournal, broker: BrokerPort, *,
         raise IntentIntegrityError('Broker order identity set changed during continuity assessment')
     local = {intent.client_order_id: intent for intent in journal.list_intents()}
     prefix = 'ax' + journal.journal_id + '-'
+    predecessors = (journal.observation_evidence().replacement_predecessors
+                    if any(intent.broker_order_id is not None for intent in local.values()) else {})
     for client_id, older in first.items():
         newer = second[client_id]
         if _stable_identity(older) != _stable_identity(newer):
@@ -109,35 +146,26 @@ def assess_broker_continuity(journal: IntentJournal, broker: BrokerPort, *,
                 or newer.order_type != intent.order_type
                 or newer.time_in_force != intent.time_in_force):
             raise IntentIntegrityError('Owned broker order differs from local intent terms')
-        if intent.broker_order_id and intent.broker_order_id != newer.order_id:
+        if intent.broker_order_id and order_id_key(intent.broker_order_id) != order_id_key(newer.order_id):
             raise IntentIntegrityError('Broker order identity differs from journal observation')
-        if (older.status not in STATUS_MAP or newer.status not in STATUS_MAP
+        if (not isinstance(older.status, str) or older.status not in STATUS_MAP
+                or not isinstance(newer.status, str) or newer.status not in STATUS_MAP
                 or not isinstance(older.filled_quantity, Decimal)
                 or not isinstance(newer.filled_quantity, Decimal)
                 or not older.filled_quantity.is_finite() or not newer.filled_quantity.is_finite()
                 or not Decimal(0) <= older.filled_quantity <= newer.filled_quantity <= intent.quantity):
             raise IntentIntegrityError('Owned broker order fill/status evidence invalid')
-        # Validate broker status/quantity semantics independently of eventual
-        # full fill-attribution; both snapshots must be internally coherent.
-        _validated_observation(prior_status='OUTCOME_UNKNOWN', prior_order_id=None,
-                               prior_filled=Decimal(0), quantity=intent.quantity,
-                               broker_id=older.order_id, broker_status=older.status,
-                               filled=older.filled_quantity,
-                               replacement_id=older.replaced_by_order_id)
-        _validated_observation(prior_status=STATUS_MAP[older.status],
-                               prior_order_id=older.order_id,
-                               prior_filled=older.filled_quantity,
-                               quantity=intent.quantity, broker_id=newer.order_id,
-                               broker_status=newer.status,
-                               filled=newer.filled_quantity,
-                               replacement_id=newer.replaced_by_order_id)
-        if older.status in STATUS_MAP and STATUS_MAP[older.status] in FINAL_STATES:
-            if older.status != newer.status or older.filled_quantity != newer.filled_quantity:
-                raise IntentIntegrityError('Final owned broker order regressed')
-        if older.replaced_by_order_id and older.replaced_by_order_id != newer.replaced_by_order_id:
-            raise IntentIntegrityError('Replacement successor changed')
-        if newer.filled_quantity < intent.observed_filled_quantity:
-            raise IntentIntegrityError('Broker fill quantity below journal record')
+        # The first read must also respect durable evidence. A later matching
+        # response cannot erase an earlier contradiction.
+        _validated_observation(prior_status=intent.status, prior_order_id=_link_key(intent.broker_order_id),
+                               prior_filled=intent.observed_filled_quantity, quantity=intent.quantity,
+                               broker_id=order_id_key(older.order_id), broker_status=older.status,
+                               filled=older.filled_quantity, replacement_id=_link_key(older.replaced_by_order_id))
+        if (intent.replaced_by_order_id is not None
+                and _link_key(intent.replaced_by_order_id) != _link_key(older.replaced_by_order_id)):
+            raise IntentIntegrityError('Replacement successor contradicts durable observation')
+        _require_predecessor(older, predecessors.get(order_id_key(older.order_id)))
+        _require_progress(older, newer)
 
     # Completed order evidence newer than the last durable checkpoint must be
     # present in the scoped window. Older completed orders rely on broker
@@ -179,28 +207,51 @@ def assess_broker_continuity(journal: IntentJournal, broker: BrokerPort, *,
             # Dispatch may have happened but Alpaca has not surfaced it yet.
             continue
         if (not isinstance(observed, Order) or observed.client_order_id != client_id
-                or not observed.order_id or observed.symbol != intent.symbol
+                or not isinstance(observed.order_id, str) or not observed.order_id
+                or not isinstance(observed.status, str) or observed.symbol != intent.symbol
+                or not isinstance(observed.quantity, Decimal) or not observed.quantity.is_finite()
                 or observed.side != intent.side or observed.quantity != intent.quantity
                 or observed.order_type != intent.order_type
                 or observed.time_in_force != intent.time_in_force
                 or (intent.broker_order_id is not None
-                    and observed.order_id != intent.broker_order_id)
+                    and order_id_key(observed.order_id) != order_id_key(intent.broker_order_id))
                 or not isinstance(observed.filled_quantity, Decimal)
                 or not observed.filled_quantity.is_finite()
                 or observed.filled_quantity < intent.observed_filled_quantity):
             raise IntentIntegrityError('Unresolved broker order identity or fills inconsistent')
         _validated_observation(prior_status=intent.status,
-                               prior_order_id=intent.broker_order_id,
+                               prior_order_id=_link_key(intent.broker_order_id),
                                prior_filled=intent.observed_filled_quantity,
-                               quantity=intent.quantity, broker_id=observed.order_id,
+                               quantity=intent.quantity, broker_id=order_id_key(observed.order_id),
                                broker_status=observed.status,
                                filled=observed.filled_quantity,
-                               replacement_id=observed.replaced_by_order_id)
-        directly_found.add(client_id)
-        if client_id in second and _stable_identity(observed) != _stable_identity(second[client_id]):
-            raise IntentIntegrityError('Direct broker lookup contradicts scoped history')
-        if client_id not in second and journal.scan_checkpoint is None:
+                               replacement_id=_link_key(observed.replaced_by_order_id))
+        _require_predecessor(observed, predecessors.get(order_id_key(observed.order_id)))
+        if (intent.replaced_by_order_id is not None
+                and _link_key(intent.replaced_by_order_id) != _link_key(observed.replaced_by_order_id)):
+            raise IntentIntegrityError('Replacement successor contradicts durable observation')
+        history = second.get(client_id)
+        if history is not None:
+            if _stable_identity(observed) != _stable_identity(history):
+                raise IntentIntegrityError('Direct broker lookup contradicts scoped history')
+            _require_progress(history, observed)
+        elif journal.scan_checkpoint is None:
             raise IntentIntegrityError('Unresolved broker order absent from initial scoped discovery')
+        if intent.broker_order_id is not None:
+            # Known unresolved orders need both endpoints, even outside the window.
+            # Both reads draw from the existing direct-request budget.
+            rechecks += 1
+            if rechecks > 100:
+                raise IntentIntegrityError('Unresolved order lookup budget exceeded')
+            try:
+                by_id = validate_order_lookup(broker.get_order_by_id(intent.broker_order_id),
+                                              intent.broker_order_id)
+            except (BrokerError, ValueError, AttributeError) as exc:
+                raise IntentIntegrityError('Unresolved broker-ID lookup evidence unavailable') from exc
+            if _stable_identity(by_id) != _stable_identity(observed):
+                raise IntentIntegrityError('Broker-ID lookup contradicts client-order lookup')
+            _require_progress(observed, by_id)
+        directly_found.add(client_id)
     unresolved = tuple(sorted(client_id for client_id, intent in local.items()
                               if intent.status not in ('WITHDRAWN', 'FILLED', 'BROKER_CANCELED',
                                                        'BROKER_EXPIRED', 'BROKER_REJECTED')))

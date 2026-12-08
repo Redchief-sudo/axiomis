@@ -8,6 +8,7 @@ import unittest
 from dataclasses import replace
 from decimal import Decimal as D
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from broker.port import BrokerUnavailable, OrderRequest, TradingDisabled
@@ -73,7 +74,7 @@ class RecoveryTests(unittest.TestCase):
             with self.assertRaises(IntentIntegrityError):
                 assess_broker_continuity(journal,self.broker)
 
-    def test_history_change_between_reads_refuses(self):
+    def test_client_lookup_cannot_regress_filled_scoped_history(self):
         with self.journal() as journal:
             req = self.request(journal)
             journal.prepare(req)
@@ -87,9 +88,36 @@ class RecoveryTests(unittest.TestCase):
                 if counter[0] == 2:
                     return (replace(results[0], status='filled', filled_quantity=D('2')) ,)
                 return results
-            self.broker.get_order_history_complete=changing
-            report = assess_broker_continuity(journal,self.broker)
-            self.assertEqual(report.unresolved_intents, (req.client_order_id,))
+            self.broker.get_order_history_complete = changing
+            before = journal.events(req.client_order_id)
+            with self.assertRaises(IntentIntegrityError):
+                journal.catch_up_continuity(self.broker)
+            self.assertEqual(journal.events(req.client_order_id), before)
+            self.assertEqual(journal.journal_events(), ())
+            self.assertIsNone(journal.scan_checkpoint)
+
+    def test_durable_canceled_order_cannot_reopen_in_scoped_history_after_restart(self):
+        with self.journal() as journal:
+            req = self.request(journal)
+            journal.prepare(req)
+            order = self.broker.submit_order(req)
+            self.broker.cancel_order(order.order_id)
+            journal.reconcile_observed(self.broker, req.client_order_id)
+            before = journal.events(req.client_order_id)
+            canceled = self.broker.get_order_by_client_order_id(req.client_order_id)
+
+        with self.journal() as reopened:
+            for later in (order, canceled):
+                # A later matching response cannot erase the earlier contradiction.
+                with (self.subTest(later_status=later.status),
+                      patch.object(self.broker, 'get_order_history_window',
+                                   side_effect=[(order,), (later,)])):
+                    with self.assertRaises(IntentIntegrityError):
+                        reopened.catch_up_continuity(self.broker)
+                    self.assertEqual(reopened.get(req.client_order_id).status, 'BROKER_CANCELED')
+                    self.assertEqual(reopened.events(req.client_order_id), before)
+                    self.assertEqual(reopened.journal_events(), ())
+                    self.assertIsNone(reopened.scan_checkpoint)
 
     def test_missing_historic_observed_order_refuses(self):
         with self.journal() as journal:

@@ -9,8 +9,9 @@ from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
+from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from broker.port import BrokerUnavailable, OrderRequest, Quote
+from broker.port import BrokerNotFound, BrokerUnavailable, OrderRequest, Quote
 from broker.simulated import SimulatedBroker
 from order_control.journal import IntentIntegrityError, IntentJournal
 from order_control.recovery import assess_broker_continuity
@@ -79,6 +80,66 @@ class UnresolvedContinuityTests(unittest.TestCase):
             self.broker.get_order_by_client_order_id=lambda _: replace(actual, symbol='MSFT')
             with self.assertRaisesRegex(IntentIntegrityError,'inconsistent'):
                 assess_broker_continuity(j,self.broker)
+
+    def test_known_id_is_checked_outside_window_after_restart(self):
+        with self.journal() as journal:
+            req = self.request(journal)
+            journal.mark_dispatch_pending(req.client_order_id, self.broker)
+            order = self.broker.submit_order(req)
+            self.broker.fill(req.client_order_id, Decimal('1'), Decimal('100'))
+            observed = journal.reconcile_observed(self.broker, req.client_order_id)
+            before = journal.events(req.client_order_id), journal.journal_events(), journal.scan_checkpoint
+        self.broker.get_order_history_window = lambda *_: ()
+
+        with self.journal() as reopened:
+            responses = (
+                {'side_effect': BrokerNotFound('not visible')},
+                {'return_value': replace(order, order_id='SIM-OTHER')},
+                {'return_value': order},
+            )
+            for response in responses:
+                with self.subTest(response=response), patch.object(self.broker, 'get_order_by_id', **response):
+                    with self.assertRaises(IntentIntegrityError):
+                        reopened.catch_up_continuity(self.broker)
+                    self.assertEqual(reopened.get(req.client_order_id), observed)
+                    self.assertEqual((reopened.events(req.client_order_id), reopened.journal_events(),
+                                      reopened.scan_checkpoint), before)
+            with patch.object(self.broker, 'get_order_by_id', wraps=self.broker.get_order_by_id) as direct:
+                report = assess_broker_continuity(reopened, self.broker)
+                direct.assert_called_once_with(observed.broker_order_id)
+            self.assertEqual(report.unresolved_intents, (req.client_order_id,))
+            self.assertFalse(report.dispatch_authorized)
+
+    def test_known_predecessor_cannot_disappear_from_all_sources_after_restart(self):
+        with self.journal() as journal:
+            req = self.request(journal)
+            order = self.broker.submit_order(req)
+            self.broker.orders[req.client_order_id] = replace(order, replaces_order_id='SIM-PREDECESSOR')
+            journal.reconcile_observed(self.broker, req.client_order_id)
+            before = journal.events(req.client_order_id)
+        self.broker.orders[req.client_order_id] = order
+
+        with self.journal() as reopened:
+            with self.assertRaises(IntentIntegrityError):
+                reopened.catch_up_continuity(self.broker)
+            self.assertEqual(reopened.events(req.client_order_id), before)
+            self.assertEqual(reopened.journal_events(), ())
+            self.assertIsNone(reopened.scan_checkpoint)
+
+    def test_combined_direct_reads_respect_shared_request_budget(self):
+        with self.journal() as journal:
+            for _ in range(51):
+                req = self.request(journal)
+                self.broker.submit_order(req)
+                journal.reconcile_observed(self.broker, req.client_order_id)
+            with (patch.object(self.broker, 'get_order_by_id', wraps=self.broker.get_order_by_id) as direct,
+                  patch.object(self.broker, 'get_order_by_client_order_id',
+                               wraps=self.broker.get_order_by_client_order_id) as by_client):
+                with self.assertRaisesRegex(IntentIntegrityError, 'budget exceeded'):
+                    journal.catch_up_continuity(self.broker)
+                self.assertEqual(direct.call_count + by_client.call_count, 100)
+            self.assertEqual(journal.journal_events(), ())
+            self.assertIsNone(journal.scan_checkpoint)
 
     def test_unknown_lookup_failure_refuses_checkpoint_without_commit(self):
         with self.journal() as j:
