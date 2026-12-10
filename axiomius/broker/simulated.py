@@ -85,11 +85,16 @@ class SimulatedBroker:
             raise BrokerEvidenceError('Duplicate simulated broker order ID')
         return validate_order_lookup(matches[0], order_id)
 
-    def get_activities(self, *, order_id=None):
+    def get_activities(self, *, order_id=None, max_pages=100):
         self._online()
-        if order_id is not None and (not isinstance(order_id, str) or not order_id):
-            raise ValueError('order_id must be a nonempty string')
-        return tuple(a for a in self.activities if order_id is None or a.order_id == order_id)
+        if order_id is not None and (not isinstance(order_id, str) or not order_id or order_id != order_id.strip()):
+            raise ValueError('order_id must be a nonempty string without surrounding whitespace')
+        if type(max_pages) is not int or not 1 <= max_pages <= 100:
+            raise ValueError('Activity page budget must be 1..100')
+        activities = tuple(a for a in self.activities if order_id is None or a.order_id == order_id)
+        if len(activities) > (max_pages - 1) * 100:
+            raise BrokerUnavailable('Activity history exceeds page safety limit')
+        return activities
 
     def submit_order(self, request: OrderRequest):
         self._online()

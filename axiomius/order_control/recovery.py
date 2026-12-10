@@ -6,15 +6,23 @@ broker-backed qualification and reconciled risk reservations.
 """
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
-from decimal import Decimal
+from decimal import Context, Decimal, DecimalException, Inexact, InvalidOperation, Overflow
 from datetime import datetime, timezone, timedelta
 
-from broker.integrity import order_id_key, validate_order_lookup
+from broker.integrity import order_id_key, validate_activity, validate_order_lookup
 from broker.market_data import broker_time
-from broker.port import BrokerError, BrokerPort, Order
-from order_control.journal import (STATUS_MAP, IntentIntegrityError, IntentJournal,
-                                   _validated_observation)
+from broker.port import Activity, BrokerError, BrokerPort, Order
+from order_control.journal import (STATUS_MAP, IntentIntegrityError, IntentJournal, IntentRecord,
+                                   ObservationEvidence, _validated_observation)
+
+
+_TERMINAL_INTENTS = frozenset({'FILLED', 'BROKER_CANCELED', 'BROKER_EXPIRED', 'BROKER_REJECTED'})
+# Two 40-request order scans, up to 100 direct reads, two 8-request fill
+# scans, and account/clock reads fit within the existing 200-request budget
+# for one assessment. This is a local bound, independent of venue throttling.
+_CHECKPOINT_FILL_PAGES = 8
 
 
 @dataclass(frozen=True)
@@ -27,6 +35,7 @@ class ContinuityReport:
     dispatch_authorized: bool = False
     checkpoint: str | None = None
     status: str = 'ADVANCED'
+    fill_history_checked: bool = False
 
 
 def _index_orders(items: tuple[Order, ...]) -> dict[str, Order]:
@@ -80,12 +89,99 @@ def _require_progress(earlier: Order, later: Order) -> None:
                            filled=later.filled_quantity, replacement_id=_link_key(later.replaced_by_order_id))
 
 
+def _activity_scan(broker: BrokerPort) -> dict[str, Activity]:
+    fills: dict[str, Activity] = {}
+    try:
+        for fill in broker.get_activities(max_pages=_CHECKPOINT_FILL_PAGES):
+            validate_activity(fill)
+            if fill.activity_id in fills:
+                raise IntentIntegrityError('Duplicate activity in checkpoint fill evidence')
+            if len(fills) >= (_CHECKPOINT_FILL_PAGES - 1) * 100:
+                raise IntentIntegrityError('Checkpoint fill evidence exceeds the activity budget')
+            fills[fill.activity_id] = fill
+    except (BrokerError, TypeError, AttributeError) as exc:
+        raise IntentIntegrityError('Scoped checkpoint fill evidence unavailable') from exc
+    return fills
+
+
+def _verify_fill_continuity(broker: BrokerPort, local: dict[str, IntentRecord], prefix: str,
+                            observed: dict[str, Order], evidence: ObservationEvidence,
+                            read_by_id: Callable[[str], Order]) -> None:
+    fills = _activity_scan(broker)
+    for client_id, intent in local.items():
+        order = observed.get(client_id)
+        if order is None and intent.status in _TERMINAL_INTENTS and intent.broker_order_id is not None:
+            # Scoped history can omit an older completed order. Its absence
+            # cannot substitute for a current identity and terminal observation.
+            order = read_by_id(intent.broker_order_id)
+            if (order.client_order_id != client_id or order.symbol != intent.symbol
+                    or order.side != intent.side or order.quantity != intent.quantity
+                    or order.order_type != intent.order_type or order.time_in_force != intent.time_in_force
+                    or STATUS_MAP[order.status] != intent.status):
+                raise IntentIntegrityError('Historical order contradicts durable intent')
+            _require_predecessor(order, evidence.replacement_predecessors.get(order_id_key(order.order_id)))
+            observed[client_id] = order
+        if order is not None and order.filled_quantity != intent.observed_filled_quantity:
+            raise IntentIntegrityError('Observed fills must be durably reconciled before checkpointing')
+        if (intent.replaced_by_order_id is not None
+                or (order is not None and order.replaced_by_order_id is not None)):
+            # A successor can already have filled with no activity visible at
+            # this instant. Keep the chain pending independent reconciliation.
+            raise IntentIntegrityError('Unresolved replacement chain prevents fill checkpointing')
+
+    by_order_id: dict[str, Order] = {}
+    for order in observed.values():
+        key = order_id_key(order.order_id)
+        if key in by_order_id:
+            raise IntentIntegrityError('Conflicting broker order ownership during fill discovery')
+        by_order_id[key] = order
+
+    if evidence.fills.keys() - fills.keys():
+        raise IntentIntegrityError('Recorded activity is missing from checkpoint fill evidence')
+    # Even outside journal scope, attributed rows cannot account for more
+    # shares than the order reports. Trap rounding instead of hiding excess.
+    quantity_math = Context(prec=38, Emin=-38, Emax=37, clamp=0,
+                            traps=[Inexact, InvalidOperation, Overflow])
+    totals: dict[str, Decimal] = {}
+    for activity_id, fill in fills.items():
+        key = order_id_key(fill.order_id)
+        prior = evidence.fills.get(activity_id)
+        if prior is not None and (order_id_key(prior.broker_order_id) != key or prior.quantity != fill.quantity):
+            raise IntentIntegrityError('Activity contradicts durable fill ownership or quantity')
+        order = by_order_id.get(key)
+        if order is None:
+            order = read_by_id(fill.order_id)
+            if order.client_order_id in observed:
+                raise IntentIntegrityError('Conflicting client order identity during fill discovery')
+            observed[order.client_order_id] = order
+            by_order_id[key] = order
+        if (fill.symbol != order.symbol or fill.side != order.side
+                or not isinstance(order.filled_quantity, Decimal) or not order.filled_quantity.is_finite()):
+            raise IntentIntegrityError('Fill contradicts observed order evidence')
+        try:
+            totals[key] = quantity_math.add(totals.get(key, Decimal(0)), fill.quantity)
+        except DecimalException as exc:
+            raise IntentIntegrityError('Checkpoint activity quantities cannot be added exactly') from exc
+        if totals[key] > order.filled_quantity:
+            raise IntentIntegrityError('Checkpoint activities exceed observed order quantity')
+        if prior is None and (order.client_order_id.startswith(prefix)
+                              or order.replaces_order_id is not None or order.replaced_by_order_id is not None):
+            raise IntentIntegrityError('Unattributed owned or replacement fill prevents checkpointing')
+        if prior is not None and not order.client_order_id.startswith(prefix):
+            raise IntentIntegrityError('Recorded fill is no longer attributed to its journal')
+
+    if _activity_scan(broker) != fills:
+        raise IntentIntegrityError('Checkpoint fill evidence changed between reads')
+
+
 def assess_broker_continuity(journal: IntentJournal, broker: BrokerPort, *,
-                             scan_until: datetime | None = None) -> ContinuityReport:
+                             scan_until: datetime | None = None,
+                             verify_fill_history: bool = False) -> ContinuityReport:
     """Conservative scoped discovery and direct verification of observed orders.
 
     Neither API history nor a successful not-found lookup establishes a
     historical negative; this report cannot grant dispatch authorization.
+    Checkpoint writers require corroborated book and activity observations.
     """
     if broker.venue != journal.venue:
         raise IntentIntegrityError('Broker venue mismatch')
@@ -128,8 +224,10 @@ def assess_broker_continuity(journal: IntentJournal, broker: BrokerPort, *,
         raise IntentIntegrityError('Broker order identity set changed during continuity assessment')
     local = {intent.client_order_id: intent for intent in journal.list_intents()}
     prefix = 'ax' + journal.journal_id + '-'
-    predecessors = (journal.observation_evidence().replacement_predecessors
-                    if any(intent.broker_order_id is not None for intent in local.values()) else {})
+    evidence = (journal.observation_evidence()
+                if verify_fill_history or any(intent.broker_order_id is not None for intent in local.values())
+                else ObservationEvidence({}, {}))
+    predecessors = evidence.replacement_predecessors
     for client_id, older in first.items():
         newer = second[client_id]
         if _stable_identity(older) != _stable_identity(newer):
@@ -167,18 +265,16 @@ def assess_broker_continuity(journal: IntentJournal, broker: BrokerPort, *,
         _require_predecessor(older, predecessors.get(order_id_key(older.order_id)))
         _require_progress(older, newer)
 
-    # Completed order evidence newer than the last durable checkpoint must be
-    # present in the scoped window. Older completed orders rely on broker
-    # retention and the previously validated journal event history.
+    # Preserve the recent-terminal guard in order-only diagnostics.
+    # Checkpoint assessments directly retrace terminal orders missing from history.
     anchor = journal._db.execute(
         "SELECT revision FROM events WHERE action IN ('DISPATCH_PENDING','CONTINUITY_CHECKPOINT') ORDER BY revision DESC LIMIT 1"
     ).fetchone()
     anchor_revision = anchor[0] if anchor and journal.scan_checkpoint is not None else 0
     for client_id, intent in local.items():
         if (intent.broker_order_id and intent.status in
-                {'FILLED', 'BROKER_CANCELED', 'BROKER_EXPIRED', 'BROKER_REJECTED'}
-                and intent.revision > anchor_revision and client_id not in second
-                and scan_until is None):
+                _TERMINAL_INTENTS and intent.revision > anchor_revision and client_id not in second
+                and scan_until is None and not verify_fill_history):
             raise IntentIntegrityError('Recently finalized broker order missing from discovery')
 
     # An uncertain submission has no broker ID yet. Its discovery window may
@@ -187,22 +283,34 @@ def assess_broker_continuity(journal: IntentJournal, broker: BrokerPort, *,
     # bounded history response. A not-found result NEVER resolves uncertainty.
     rechecks = 0
     directly_found: set[str] = set()
-    terminal_intents = {'FILLED', 'BROKER_CANCELED', 'BROKER_EXPIRED', 'BROKER_REJECTED'}
-    for client_id, intent in local.items():
-        needs_lookup = (intent.status in {'DISPATCH_PENDING', 'OUTCOME_UNKNOWN'}
-                        or (intent.broker_order_id is not None
-                            and intent.status not in terminal_intents))
-        if not needs_lookup:
-            continue
+    observed_orders = dict(second)
+
+    def count_direct_read() -> None:
+        nonlocal rechecks
         rechecks += 1
         if rechecks > 100:
             raise IntentIntegrityError('Unresolved order lookup budget exceeded')
+
+    def read_by_id(order_id: str) -> Order:
+        count_direct_read()
+        try:
+            return validate_order_lookup(broker.get_order_by_id(order_id), order_id)
+        except (BrokerError, ValueError, AttributeError) as exc:
+            raise IntentIntegrityError('Broker-ID lookup evidence unavailable') from exc
+
+    for client_id, intent in local.items():
+        needs_lookup = (intent.status in {'DISPATCH_PENDING', 'OUTCOME_UNKNOWN'}
+                        or (intent.broker_order_id is not None
+                            and intent.status not in _TERMINAL_INTENTS))
+        if not needs_lookup:
+            continue
+        count_direct_read()
         try:
             observed = broker.get_order_by_client_order_id(client_id)
         except BrokerError as exc:
             raise IntentIntegrityError('Unresolved order lookup unavailable') from exc
         if observed is None:
-            if intent.broker_order_id is not None:
+            if intent.broker_order_id is not None or (verify_fill_history and client_id in second):
                 raise IntentIntegrityError('Previously observed broker order disappeared')
             # Dispatch may have happened but Alpaca has not surfaced it yet.
             continue
@@ -240,18 +348,15 @@ def assess_broker_continuity(journal: IntentJournal, broker: BrokerPort, *,
         if intent.broker_order_id is not None:
             # Known unresolved orders need both endpoints, even outside the window.
             # Both reads draw from the existing direct-request budget.
-            rechecks += 1
-            if rechecks > 100:
-                raise IntentIntegrityError('Unresolved order lookup budget exceeded')
-            try:
-                by_id = validate_order_lookup(broker.get_order_by_id(intent.broker_order_id),
-                                              intent.broker_order_id)
-            except (BrokerError, ValueError, AttributeError) as exc:
-                raise IntentIntegrityError('Unresolved broker-ID lookup evidence unavailable') from exc
+            by_id = read_by_id(intent.broker_order_id)
             if _stable_identity(by_id) != _stable_identity(observed):
                 raise IntentIntegrityError('Broker-ID lookup contradicts client-order lookup')
             _require_progress(observed, by_id)
+            observed = by_id
+        observed_orders[client_id] = observed
         directly_found.add(client_id)
+    if verify_fill_history:
+        _verify_fill_continuity(broker, local, prefix, observed_orders, evidence, read_by_id)
     unresolved = tuple(sorted(client_id for client_id, intent in local.items()
                               if intent.status not in ('WITHDRAWN', 'FILLED', 'BROKER_CANCELED',
                                                        'BROKER_EXPIRED', 'BROKER_REJECTED')))
@@ -264,4 +369,4 @@ def assess_broker_continuity(journal: IntentJournal, broker: BrokerPort, *,
     if old_checkpoint and proposed < old_checkpoint:
         raise IntentIntegrityError('Broker time precedes discovery checkpoint')
     return ContinuityReport(journal.journal_id, len(second), len(local), unresolved, owned,
-                            checkpoint=format_time(proposed))
+                            checkpoint=format_time(proposed), fill_history_checked=verify_fill_history)

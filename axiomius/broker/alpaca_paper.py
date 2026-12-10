@@ -8,7 +8,7 @@ import urllib.request
 from decimal import Decimal, InvalidOperation
 from uuid import UUID
 
-from broker.integrity import validate_order_lookup
+from broker.integrity import validate_activity, validate_order_lookup
 from broker.port import (Account, Activity, BrokerAuthenticationError, BrokerError, BrokerEvidenceError,
                          BrokerNotFound, BrokerUnavailable, MarketClock, Order, Position, Quote,
                          TradingDisabled)
@@ -432,46 +432,42 @@ class AlpacaPaperReadOnly:
         return self.get_order_history_window(start, (
             datetime.now(timezone.utc) + timedelta(days=1)).isoformat().replace('+00:00','Z'))
 
-    def get_activities(self, *, order_id=None):
-        """Complete bounded FILL pages. Use order_id for order attribution.
-
-        An account-wide snapshot remains intentionally bounded; no caller may
-        infer account-wide completeness after its 100-page safety ceiling.
-        """
-        if order_id is not None and (not isinstance(order_id, str) or not order_id):
-            raise ValueError('order_id must be a nonempty string')
+    def get_activities(self, *, order_id=None, max_pages=100):
+        """Read broker-visible FILL pages, stopping only at an empty page."""
+        if order_id is not None and (not isinstance(order_id, str) or not order_id or order_id != order_id.strip()):
+            raise ValueError('order_id must be a nonempty string without surrounding whitespace')
+        if type(max_pages) is not int or not 1 <= max_pages <= 100:
+            raise ValueError('Activity page budget must be 1..100')
         result, seen, token = [], set(), None
-        for _ in range(100):
+        for _ in range(max_pages):
             params = {'direction': 'desc', 'page_size': 100}
             if order_id is not None:
                 params['order_id'] = order_id
-            if token:
+            if token is not None:
                 params['page_token'] = token
             rows = self._get(PAPER, '/v2/account/activities/FILL', params)
             if not isinstance(rows, list) or len(rows) > 100:
                 raise BrokerUnavailable('Invalid activity page')
-            for x in rows:
+            if not rows:
+                return tuple(result)
+            for row in rows:
                 try:
-                    activity = Activity(str(x['id']), str(x['order_id']), str(x['symbol']),
-                                        str(x['side']), _decimal(x['qty'], 'fill qty'),
-                                        _decimal(x['price'], 'fill price'), str(x['transaction_time']))
+                    if not isinstance(row, dict) or row.get('activity_type', 'FILL') != 'FILL':
+                        raise BrokerEvidenceError('Expected a FILL activity')
+                    activity = validate_activity(Activity(
+                        row['id'], row['order_id'], row['symbol'], row['side'],
+                        _lookup_decimal(row['qty'], 'fill qty'), _lookup_decimal(row['price'], 'fill price'),
+                        row['transaction_time'],
+                    ))
                 except (KeyError, TypeError) as exc:
                     raise BrokerUnavailable('Invalid fill activity') from exc
-                if not activity.activity_id or activity.activity_id in seen:
-                    raise BrokerUnavailable('Duplicate or invalid fill activity across pages')
+                if activity.activity_id in seen:
+                    raise BrokerUnavailable('Duplicate fill activity across pages')
                 if order_id is not None and activity.order_id != order_id:
                     raise BrokerUnavailable('Broker ignored order_id activity filter')
                 seen.add(activity.activity_id)
                 result.append(activity)
-            if len(rows) < 100:
-                return tuple(result)
-            try:
-                new_token = str(rows[-1]['id'])
-            except (KeyError, TypeError) as exc:
-                raise BrokerUnavailable('Activity page missing token') from exc
-            if new_token == token or not new_token:
-                raise BrokerUnavailable('Activity pagination did not advance')
-            token = new_token
+            token = result[-1].activity_id
         raise BrokerUnavailable('Activity history exceeds page safety limit')
 
     def submit_order(self, request):

@@ -137,7 +137,10 @@ class PaperReadOnlyTests(unittest.TestCase):
         }
         def transport(url):
             self.calls.append(url)
-            return self.samples[urlparse(url).path]
+            request = urlparse(url)
+            if request.path == '/v2/account/activities/FILL' and 'page_token' in parse_qs(request.query):
+                return []
+            return self.samples[request.path]
         self.b = AlpacaPaperReadOnly('fake-key', 'fake-secret', transport=transport)
 
     @staticmethod

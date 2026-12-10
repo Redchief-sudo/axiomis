@@ -121,8 +121,9 @@ class SnapshotTests(unittest.TestCase):
         order, fills = reconcile_order_fills(adapter.broker, 'c1')
         self.assertEqual(order.filled_quantity, D('2'))
         self.assertEqual(len(fills), 2)
-        self.assertEqual(len([url for url in adapter.urls if '/activities/' in url]), 1)
-        self.assertIn('order_id=order-1', adapter.urls[-1])
+        fill_urls = [url for url in adapter.urls if '/activities/' in url]
+        self.assertEqual(len(fill_urls), 2)
+        self.assertTrue(all('order_id=order-1' in url for url in fill_urls))
 
     def test_alpaca_adapter_remains_strictly_read_only(self):
         with self.assertRaises(TradingDisabled):

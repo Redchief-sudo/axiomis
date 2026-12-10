@@ -3,6 +3,7 @@ from dataclasses import dataclass
 from decimal import Decimal
 from uuid import UUID
 
+from broker.market_data import broker_time_order_key
 from broker.port import (Account, Activity, BrokerError, BrokerEvidenceError, BrokerNotFound,
                          BrokerPort, BrokerUnavailable, Order, OrderOutcomeUnknown)
 
@@ -152,6 +153,19 @@ def recover_by_client_order_id(broker: BrokerPort, client_order_id: str):
     return order
 
 
+def validate_activity(activity: Activity) -> Activity:
+    """Require an identified, time-stamped fill with exact positive amounts."""
+    if (not isinstance(activity, Activity)
+            or not all(_nonempty_text(value) for value in
+                       (activity.activity_id, activity.order_id, activity.symbol))
+            or activity.side not in ('buy', 'sell')
+            or any(not isinstance(value, Decimal) or not value.is_finite() or value <= 0
+                   for value in (activity.quantity, activity.price))):
+        raise BrokerEvidenceError('Invalid fill activity identity or amounts')
+    broker_time_order_key(activity.transaction_time)
+    return activity
+
+
 def reconcile_order_fills(broker: BrokerPort, client_order_id: str):
     """Cross-check broker order quantity with FILL activities; no inferred fills.
 
@@ -164,12 +178,8 @@ def reconcile_order_fills(broker: BrokerPort, client_order_id: str):
             or not isinstance(order.filled_quantity, Decimal) or not order.filled_quantity.is_finite()
             or order.quantity <= 0 or not 0 <= order.filled_quantity <= order.quantity):
         raise BrokerError('Invalid broker order identity or quantities')
-    fills = broker.get_activities(order_id=order.order_id)
-    if any(not isinstance(a, Activity) or a.order_id != order.order_id
-           or a.symbol != order.symbol or a.side != order.side
-           or not isinstance(a.quantity, Decimal) or not a.quantity.is_finite() or a.quantity <= 0
-           or not isinstance(a.price, Decimal) or not a.price.is_finite() or a.price <= 0
-           for a in fills):
+    fills = tuple(validate_activity(a) for a in broker.get_activities(order_id=order.order_id))
+    if any(a.order_id != order.order_id or a.symbol != order.symbol or a.side != order.side for a in fills):
         raise BrokerError('Broker fill identity or quantity mismatch')
     if sum((a.quantity for a in fills), Decimal('0')) != order.filled_quantity:
         raise BrokerError('Broker order and fill activity disagreement')

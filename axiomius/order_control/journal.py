@@ -643,7 +643,7 @@ class IntentJournal:
             old = self._row(client_id)
             if old is None or old.status != 'PREPARED':
                 raise IntentIntegrityError('Only a prepared intent can enter dispatch pending')
-            report = assess_broker_continuity(self, broker)
+            report = assess_broker_continuity(self, broker, verify_fill_history=True)
             if client_id in report.known_owned_order_ids:
                 raise IntentIntegrityError('Existing broker order prevents a new dispatch marker')
             if report.unresolved_intents != (client_id,):
@@ -651,7 +651,7 @@ class IntentJournal:
                 # intent when any other unresolved intent is present.
                 raise IntentIntegrityError('Other unresolved intents prevent dispatch marker')
             self._db.execute("UPDATE intents SET status='DISPATCH_PENDING' WHERE client_id=?", (client_id,))
-            if report.checkpoint is None:
+            if report.checkpoint is None or not report.fill_history_checked:
                 raise IntentIntegrityError('Continuity report lacks broker-time checkpoint')
             self.scan_checkpoint = _checkpoint_text(_utc_checkpoint(report.checkpoint))
             self._db.execute('UPDATE journal_meta SET scan_checkpoint=? WHERE id=1', (self.scan_checkpoint,))
@@ -677,12 +677,11 @@ class IntentJournal:
             raise ValueError('Catch-up window must be 60..3600 whole seconds')
         self._db.execute('BEGIN IMMEDIATE')
         try:
-            local = self.list_intents()
             baseline = (_utc_checkpoint(self.scan_checkpoint) if self.scan_checkpoint
                         else _utc_checkpoint(self.created_at) - timedelta(minutes=5))
             scan_end = baseline + timedelta(seconds=max_window_seconds)
-            report = assess_broker_continuity(self, broker, scan_until=scan_end)
-            if report.checkpoint is None:
+            report = assess_broker_continuity(self, broker, scan_until=scan_end, verify_fill_history=True)
+            if report.checkpoint is None or not report.fill_history_checked:
                 raise IntentIntegrityError('No verified catch-up checkpoint')
             new_checkpoint = _utc_checkpoint(report.checkpoint)
             if new_checkpoint - baseline < timedelta(seconds=1):

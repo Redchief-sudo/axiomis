@@ -115,7 +115,9 @@ class AlpacaFocusedHistoryTests(unittest.TestCase):
         paper = ScriptedAlpaca()
         order, fills = reconcile_order_fills(paper.broker, 'c1')
         self.assertEqual(len(fills), 2)
-        self.assertEqual(len([u for u in paper.urls if '/activities/' in u]), 1)
+        fill_urls = [u for u in paper.urls if '/activities/' in u]
+        self.assertEqual(len(fill_urls), 2)
+        self.assertEqual(parse_qs(urlparse(fill_urls[-1]).query)['page_token'], ['activity-2'])
 
     def test_exactly_full_page_fetches_next_page(self):
         paper = ScriptedAlpaca()
